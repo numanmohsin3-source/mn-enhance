@@ -47,6 +47,7 @@ data class EnhanceParams(
     val bgBlurLevel: Float = 0f,
     val bgBackdrop: BgBackdropMode = BgBackdropMode.NONE,
     val faceCleanLevel: Float = 0f,
+    val hdUpscaleSave: Boolean = true,
     // Manual Adjustments
     val brightness: Float = 0f,
     val contrast: Float = 0f,

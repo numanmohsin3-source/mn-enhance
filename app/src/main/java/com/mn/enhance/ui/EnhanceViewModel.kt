@@ -115,19 +115,24 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // 1-Tap Auto Enhancement button (can be clicked anytime from top/dock!)
+    // 1-Tap Auto Enhancement button (Remini-grade portrait clarity + warm studio balance + eye pop)
     fun applyAutoEnhanceOneTap() {
         val current = _uiState.value.params
         updateParams(
             current.copy(
-                enhanceLevel = 0.78f,
-                fixFlaws = 0.70f,
-                sharpenLevel = 0.45f,
-                faceCleanLevel = if (current.faceCleanLevel > 0.05f) current.faceCleanLevel else 0.48f,
+                enhanceLevel = 0.80f,
+                fixFlaws = 0.65f,
+                sharpenLevel = 0.50f,
+                faceCleanLevel = if (current.faceCleanLevel > 0.05f) current.faceCleanLevel else 0.65f,
+                hdUpscaleSave = true,
                 vectorEnabled = false
             )
         )
-        _uiState.update { it.copy(statusMessage = "Auto Enhancement applied!") }
+        _uiState.update { it.copy(statusMessage = "Remini AI Auto Enhancement applied!") }
+    }
+
+    fun toggleHdUpscaleSave(enabled: Boolean) {
+        _uiState.update { it.copy(params = it.params.copy(hdUpscaleSave = enabled)) }
     }
 
     fun resetAllEdits() {
@@ -314,8 +319,9 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
             val bitmapToSave = if (state.params.vectorEnabled && state.vectorResult != null) {
                 state.vectorResult.previewBitmap
             } else {
-                val hiCache = ImageProcessorEngine.analyzeImage(highRes)
-                ImageProcessorEngine.process(highRes, state.params, hiCache)
+                val hdSource = ImageProcessorEngine.prepareHdUpscaledSource(highRes, state.params.hdUpscaleSave)
+                val hiCache = ImageProcessorEngine.analyzeImage(hdSource)
+                ImageProcessorEngine.process(hdSource, state.params, hiCache)
             }
             val savedPath = VectorSvgConverter.saveBitmapToGallery(getApplication(), bitmapToSave)
             _uiState.update {

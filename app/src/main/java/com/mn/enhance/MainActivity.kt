@@ -867,7 +867,38 @@ private fun AiAndBgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
             ) {
                 Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Auto Enhancement", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("AI HD Enhance", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { vm.toggleHdUpscaleSave(!state.params.hdUpscaleSave) },
+                color = if (state.params.hdUpscaleSave) StudioEmerald.copy(0.24f) else Color(0xFF0F172A),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (state.params.hdUpscaleSave) StudioEmerald else Color(0xFF1E293B)
+                ),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.HighQuality,
+                        contentDescription = null,
+                        tint = if (state.params.hdUpscaleSave) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "2x HD Save",
+                        color = if (state.params.hdUpscaleSave) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 

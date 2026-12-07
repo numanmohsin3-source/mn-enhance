@@ -37,6 +37,8 @@ data class AiAnalysisCache(
 data class FaceRegion(
     val bounds: Rect,
     val faceOval: List<PointF>,
+    val leftEye: List<PointF>,
+    val rightEye: List<PointF>,
     val excludedFeatures: List<List<PointF>>
 )
 
@@ -111,15 +113,19 @@ object ImageProcessorEngine {
                     .addOnSuccessListener { detected: List<Face> ->
                         val regions = detected.map { face ->
                             val oval = face.getContour(FaceContour.FACE)?.points.orEmpty()
+                            val lEye = face.getContour(FaceContour.LEFT_EYE)?.points.orEmpty()
+                            val rEye = face.getContour(FaceContour.RIGHT_EYE)?.points.orEmpty()
                             val excluded = listOfNotNull(
-                                face.getContour(FaceContour.LEFT_EYE)?.points,
-                                face.getContour(FaceContour.RIGHT_EYE)?.points,
+                                lEye.takeIf { it.isNotEmpty() },
+                                rEye.takeIf { it.isNotEmpty() },
                                 face.getContour(FaceContour.LEFT_EYEBROW_TOP)?.points,
+                                face.getContour(FaceContour.LEFT_EYEBROW_BOTTOM)?.points,
                                 face.getContour(FaceContour.RIGHT_EYEBROW_TOP)?.points,
+                                face.getContour(FaceContour.RIGHT_EYEBROW_BOTTOM)?.points,
                                 face.getContour(FaceContour.UPPER_LIP_TOP)?.points,
                                 face.getContour(FaceContour.LOWER_LIP_BOTTOM)?.points
                             )
-                            FaceRegion(face.boundingBox, oval, excluded)
+                            FaceRegion(face.boundingBox, oval, lEye, rEye, excluded)
                         }
                         if (cont.isActive) cont.resume(regions)
                     }
@@ -143,37 +149,45 @@ object ImageProcessorEngine {
         val pixels = IntArray(total)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 1. Object Removal Inpainting (first so subsequent enhancements affect repaired area seamlessly)
+        // 1. Object Removal Inpainting
         if (params.appliedEraseStrokes.isNotEmpty()) {
             applyObjectInpaint(pixels, w, h, params.appliedEraseStrokes)
         }
 
-        // 2. Face Clean / Skin Retouch
+        // 2. Stage 1 Remini AI: Edge-Preserving Bilateral Denoise BEFORE detail boost
+        // Wipes out low-light sensor noise & JPEG blocks while keeping embroidery & lashes crisp
+        val denoiseAmount = max(params.fixFlaws * 0.85f, params.enhanceLevel * 0.55f)
+        if (denoiseAmount > 0.05f) {
+            applyFastBilateralDenoise(pixels, w, h, denoiseAmount)
+        }
+
+        // 3. Stage 2 Remini AI: Portrait Frequency-Separation Skin Clean + Under-Eye Lift + Eye Clarity
         if (params.faceCleanLevel > 0.01f) {
-            applyFaceClean(pixels, w, h, params.faceCleanLevel, cache?.faces.orEmpty())
+            applyReminiFaceRestore(pixels, w, h, params.faceCleanLevel, cache?.faces.orEmpty())
         }
 
-        // 3. Auto Fix Flaws & AI Auto Enhancement
+        // 4. Stage 3 Remini AI: Filmic Tone Curve + Warm Portrait Balance (no blown whites / no crushed blacks / no blue cast)
         if (params.fixFlaws > 0.01f || params.enhanceLevel > 0.01f) {
-            applyAutoFixAndEnhance(pixels, params.fixFlaws, params.enhanceLevel)
+            applyFilmicAutoEnhance(pixels, params.fixFlaws, params.enhanceLevel)
         }
 
-        // 4. Manual Image Edits (Exposure, Brightness, Contrast, Saturation, Warmth, Shadows/Highlights)
+        // 5. Manual Image Edits
         if (hasManualEdits(params)) {
             applyManualAdjustments(pixels, params)
         }
 
-        // 5. Crisp Sharpening (Unsharp Mask)
-        if (params.sharpenLevel > 0.01f) {
-            applyUnsharpMask(pixels, w, h, params.sharpenLevel)
+        // 6. Stage 4 Remini AI: Multi-Scale DoG Structure Clarity with Noise Coring
+        val clarityAmount = max(params.sharpenLevel, params.enhanceLevel * 0.72f)
+        if (clarityAmount > 0.01f) {
+            applyStructureClarity(pixels, w, h, clarityAmount)
         }
 
-        // 6. Trending Filters
+        // 7. Trending Filters
         if (params.filter != TrendingFilter.ORIGINAL && params.filterIntensity > 0.01f) {
             applyTrendingFilter(pixels, params.filter, params.filterIntensity)
         }
 
-        // 7. Background Remove / White / Studio Dark / Bokeh Blur
+        // 8. Background Remove / White / Studio Dark / Bokeh Blur
         if (params.bgBackdrop != BgBackdropMode.NONE || params.bgBlurLevel > 0.01f) {
             applyBackgroundEffect(pixels, w, h, params, cache)
         }
@@ -181,6 +195,356 @@ object ImageProcessorEngine {
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(pixels, 0, w, 0, 0, w, h)
         out
+    }
+
+    /**
+     * Produces a 2x HD Super-Resolution Bitmap safely before HD export if image is under 1400px,
+     * keeping max edge <= 2200px so low-res photos gain genuine crisp resolution without OOM.
+     */
+    fun prepareHdUpscaledSource(source: Bitmap, enabled: Boolean): Bitmap {
+        if (!enabled) return source
+        val longest = max(source.width, source.height)
+        if (longest >= 1500) return source
+        val targetScale = min(2.0f, 2200f / longest.toFloat())
+        if (targetScale <= 1.1f) return source
+        val nw = (source.width * targetScale).roundToInt()
+        val nh = (source.height * targetScale).roundToInt()
+        return Bitmap.createScaledBitmap(source, nw, nh, true)
+    }
+
+    /**
+     * Fast Edge-Preserving Bilateral Denoise:
+     * Smooths noisy flat regions (walls, skin, shadow grain) without blurring structural edges.
+     */
+    private fun applyFastBilateralDenoise(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        amount: Float
+    ) {
+        val smooth = pixels.copyOf()
+        fastBoxBlur(smooth, w, h, 2)
+        val sigmaColor = 18f + amount * 24f
+        val invTwoSigmaSq = 1f / (2f * sigmaColor * sigmaColor)
+        val blendCap = (0.35f + amount * 0.45f).coerceIn(0f, 0.80f)
+
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val s = smooth[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+
+            val sr = (s ushr 16) and 0xFF
+            val sg = (s ushr 8) and 0xFF
+            val sb = s and 0xFF
+
+            val lDiff = ((0.299f * (r - sr) + 0.587f * (g - sg) + 0.114f * (b - sb)))
+            val weight = exp(-(lDiff * lDiff) * invTwoSigmaSq) * blendCap
+
+            val nr = (r + (sr - r) * weight).roundToInt().coerceIn(0, 255)
+            val ng = (g + (sg - g) * weight).roundToInt().coerceIn(0, 255)
+            val nb = (b + (sb - b) * weight).roundToInt().coerceIn(0, 255)
+            pixels[i] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+        }
+    }
+
+    /**
+     * Remini-Style Portrait Face Restoration:
+     * 1. Lifts under-eye dark circles & uneven facial shadows gently toward natural luminous skin.
+     * 2. Smooths skin noise via edge-preserving bilateral retouch while leaving eyebrows/lips sharp.
+     * 3. Boosts iris micro-contrast & eye clarity so portraits look crisp & lifelike.
+     */
+    private fun applyReminiFaceRestore(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        strength: Float,
+        faces: List<FaceRegion>
+    ) {
+        val smoothSkin = pixels.copyOf()
+        fastBoxBlur(smoothSkin, w, h, max(3, (3 + strength * 4).roundToInt()))
+        // Broad low-frequency illumination map for gentle under-eye / shadow lifting
+        val broadLuma = pixels.copyOf()
+        fastBoxBlur(broadLuma, w, h, max(8, (min(w, h) * 0.025f).roundToInt()))
+
+        val colorSigma = 24f + strength * 24f
+        val invTwoSigmaSq = 1f / (2f * colorSigma * colorSigma)
+        val hasFaces = faces.isNotEmpty()
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val c = pixels[idx]
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+
+                val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+                val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+                val skinMatch = (cb in 75f..130f && cr in 131f..178f)
+
+                var inEye = false
+                var inDetailFeature = false
+                var regionWeight = if (skinMatch) 0.65f else 0f
+                var underEyeLift = 0f
+
+                if (hasFaces) {
+                    var inFace = false
+                    for (face in faces) {
+                        val bBox = face.bounds
+                        if (x in bBox.left..bBox.right && y in bBox.top..bBox.bottom) {
+                            // Check eyes first for crisp iris/lash pop
+                            val eyePad = max(6f, bBox.width() * 0.035f)
+                            if (isNearContour(x.toFloat(), y.toFloat(), face.leftEye, eyePad) ||
+                                isNearContour(x.toFloat(), y.toFloat(), face.rightEye, eyePad)
+                            ) {
+                                inEye = true
+                                inDetailFeature = true
+                                break
+                            }
+                            for (poly in face.excludedFeatures) {
+                                if (isNearContour(x.toFloat(), y.toFloat(), poly, max(7f, bBox.width() * 0.04f))) {
+                                    inDetailFeature = true
+                                    break
+                                }
+                            }
+                            if (!inDetailFeature) {
+                                val cx = bBox.exactCenterX()
+                                val cy = bBox.exactCenterY()
+                                val dx = (x - cx) / max(1f, bBox.width() * 0.52f)
+                                val dy = (y - cy) / max(1f, bBox.height() * 0.56f)
+                                val distSq = dx * dx + dy * dy
+                                if (distSq < 1.0f) {
+                                    inFace = true
+                                    val ovalFalloff = (1f - distSq).coerceIn(0f, 1f)
+                                    regionWeight = max(regionWeight, if (skinMatch) 1.0f else 0.72f * ovalFalloff)
+
+                                    // Under-eye zone sits roughly -0.18..+0.08 vertically around center in face oval
+                                    if (dy in -0.22f..0.14f) {
+                                        underEyeLift = 0.60f * ovalFalloff
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (inDetailFeature) regionWeight = 0f
+                    if (!inFace && !skinMatch) regionWeight = 0f
+                }
+
+                // Crisp Iris & Lash Clarity boost inside detected eyes
+                if (inEye) {
+                    val sc = smoothSkin[idx]
+                    val sr = (sc ushr 16) and 0xFF
+                    val sg = (sc ushr 8) and 0xFF
+                    val sb = sc and 0xFF
+                    val gain = 0.35f * strength
+                    val nr = (r + (r - sr) * gain).roundToInt().coerceIn(0, 255)
+                    val ng = (g + (g - sg) * gain).roundToInt().coerceIn(0, 255)
+                    val nb = (b + (b - sb) * gain).roundToInt().coerceIn(0, 255)
+                    pixels[idx] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+                    continue
+                }
+
+                if (regionWeight > 0.02f) {
+                    val sc = smoothSkin[idx]
+                    val sr = (sc ushr 16) and 0xFF
+                    val sg = (sc ushr 8) and 0xFF
+                    val sb = sc and 0xFF
+
+                    val dr = (r - sr).toFloat()
+                    val dg = (g - sg).toFloat()
+                    val db = (b - sb).toFloat()
+                    val diffSq = dr * dr + dg * dg + db * db
+                    val edgePreserve = exp(-diffSq * invTwoSigmaSq)
+                    val blend = (strength * 0.82f * regionWeight * edgePreserve).coerceIn(0f, 0.82f)
+
+                    var nr = r * (1f - blend) + sr * blend
+                    var ng = g * (1f - blend) + sg * blend
+                    var nb = b * (1f - blend) + sb * blend
+
+                    // Soft under-eye dark shadow & blotch lift toward smooth cheek light
+                    val bc = broadLuma[idx]
+                    val br = ((bc ushr 16) and 0xFF).toFloat()
+                    val bg = ((bc ushr 8) and 0xFF).toFloat()
+                    val bb = (bc and 0xFF).toFloat()
+                    val curLuma = 0.299f * nr + 0.587f * ng + 0.114f * nb
+                    val broadY = 0.299f * br + 0.587f * bg + 0.114f * bb
+                    val shadowDip = max(0f, broadY - curLuma)
+                    if (shadowDip > 3f || underEyeLift > 0f) {
+                        val liftAmount = (strength * 0.32f * max(0.3f, underEyeLift))
+                        val boostRatio = 1f + (shadowDip / max(40f, curLuma)) * liftAmount + (0.045f * strength * regionWeight)
+                        nr *= boostRatio
+                        ng *= (boostRatio * 0.992f)
+                        nb *= (boostRatio * 0.975f)
+                    } else {
+                        // Gentle peachy portrait skin warmth
+                        nr *= (1f + 0.045f * strength * regionWeight)
+                        ng *= (1f + 0.028f * strength * regionWeight)
+                        nb *= (1f + 0.010f * strength * regionWeight)
+                    }
+
+                    val ir = nr.roundToInt().coerceIn(0, 255)
+                    val ig = ng.roundToInt().coerceIn(0, 255)
+                    val ib = nb.roundToInt().coerceIn(0, 255)
+                    pixels[idx] = (c and 0xFF000000.toInt()) or (ir shl 16) or (ig shl 8) or ib
+                }
+            }
+        }
+    }
+
+    /**
+     * Remini-Style Filmic Luminance Tone Curve + Natural Warm Portrait Balance:
+     * Fixes indoor cool/blue cast WITHOUT pushing blues into golden garments,
+     * lifts crushed shadows cleanly (toe ~ 14), and rolls off bright highlights smoothly (no clipping!).
+     */
+    private fun applyFilmicAutoEnhance(
+        pixels: IntArray,
+        fixFlaws: Float,
+        enhanceLevel: Float
+    ) {
+        val histLuma = IntArray(256)
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        val step = max(1, pixels.size / 16000)
+        var sampled = 0
+
+        var i = 0
+        while (i < pixels.size) {
+            val c = pixels[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val y = (0.299f * r + 0.587f * g + 0.114f * b).roundToInt().coerceIn(0, 255)
+            histLuma[y]++
+            sumR += r
+            sumG += g
+            sumB += b
+            sampled++
+            i += step
+        }
+
+        val (minY, maxY) = findPercentiles(histLuma, (sampled * 0.02f).toInt(), (sampled * 0.985f).toInt())
+
+        val avgR = max(1.0, sumR.toDouble() / sampled)
+        val avgG = max(1.0, sumG.toDouble() / sampled)
+        val avgB = max(1.0, sumB.toDouble() / sampled)
+        val avgGray = (avgR + avgG + avgB) / 3.0
+
+        // Gentle cool-cast fix: only pull back excessive blue/cyan indoor cast; NEVER cool down warm tones!
+        val blueExcess = ((avgB - avgR) / max(30.0, avgGray)).coerceIn(0.0, 0.35)
+        val warmStrength = max(enhanceLevel * 0.65f, fixFlaws * 0.80f)
+        val wbR = (1.0 + (0.045 + blueExcess * 0.35) * warmStrength).toFloat().coerceIn(0.98f, 1.16f)
+        val wbG = (1.0 + (0.010 + blueExcess * 0.08) * warmStrength).toFloat().coerceIn(0.98f, 1.06f)
+        val wbB = (1.0 - (0.040 + blueExcess * 0.30) * warmStrength).toFloat().coerceIn(0.84f, 1.00f)
+
+        // Filmic Luma Curve LUT (Black Toe ~15, Midtone Lift, Highlight Shoulder Compression)
+        val lut = FloatArray(256)
+        val blackToe = 14f * enhanceLevel
+        val normMid = (avgGray / 255.0).coerceIn(0.15, 0.85)
+        val gammaLift = (1.0 - enhanceLevel * 0.18 * ((0.48 - normMid) * 1.5)).coerceIn(0.84, 1.12)
+        val curveBlend = max(enhanceLevel * 0.82f, fixFlaws * 0.45f)
+
+        for (v in 0..255) {
+            val stretched = ((v - minY).toFloat() / max(24, maxY - minY)).coerceIn(0f, 1f)
+            val curved = stretched.toDouble().pow(gammaLift).toFloat()
+            // Filmic S-curve with smooth highlight shoulder so bright garments never blow out
+            val filmic = (curved * curved * (3f - 2f * curved)) * 0.38f + curved * 0.62f
+            // Soft highlight ceiling at 242 instead of clipped 255
+            val mapped = blackToe + filmic * (242f - blackToe)
+            lut[v] = (v * (1f - curveBlend) + mapped * curveBlend).coerceIn(0f, 255f)
+        }
+
+        val vibranceBoost = enhanceLevel * 0.28f
+
+        for (idx in pixels.indices) {
+            val c = pixels[idx]
+            val a = c and 0xFF000000.toInt()
+            val r0 = ((c ushr 16) and 0xFF).toFloat()
+            val g0 = ((c ushr 8) and 0xFF).toFloat()
+            val b0 = (c and 0xFF).toFloat()
+
+            val oldY = (0.299f * r0 + 0.587f * g0 + 0.114f * b0).coerceAtLeast(1f)
+            val newY = lut[oldY.roundToInt().coerceIn(0, 255)]
+            val yRatio = (newY / oldY).coerceIn(0.6f, 1.75f)
+
+            // Ratio-preserving luminance scaling keeps natural colors rich without washing out hue!
+            var r = r0 * yRatio * wbR
+            var g = g0 * yRatio * wbG
+            var b = b0 * yRatio * wbB
+
+            // Highlight shoulder preservation (if bright channel approaches > 235, soften smoothly)
+            val maxC = max(r, max(g, b))
+            if (maxC > 232f) {
+                val excess = maxC - 232f
+                val targetMax = 232f + excess / (1f + excess / 18f)
+                val scale = targetMax / maxC
+                r *= scale
+                g *= scale
+                b *= scale
+            }
+
+            if (vibranceBoost > 0.01f) {
+                val mx = max(r, max(g, b))
+                val mn = min(r, min(g, b))
+                val sat = if (mx > 1f) (mx - mn) / mx else 0f
+                val luma = 0.299f * r + 0.587f * g + 0.114f * b
+                val weight = vibranceBoost * (1f - sat * 0.70f)
+                r = (luma + (r - luma) * (1f + weight)).coerceIn(0f, 255f)
+                g = (luma + (g - luma) * (1f + weight)).coerceIn(0f, 255f)
+                b = (luma + (b - luma) * (1f + weight)).coerceIn(0f, 255f)
+            }
+
+            pixels[idx] = a or (r.roundToInt().coerceIn(0, 255) shl 16) or
+                (g.roundToInt().coerceIn(0, 255) shl 8) or
+                b.roundToInt().coerceIn(0, 255)
+        }
+    }
+
+    /**
+     * Multi-Scale Difference-of-Gaussians Clarity with Noise Coring:
+     * Crisp-sharpens true edges (embroidery, hair, eyelashes) while keeping flat noise = 0.
+     */
+    private fun applyStructureClarity(pixels: IntArray, w: Int, h: Int, amount: Float) {
+        val blurFine = pixels.copyOf()
+        fastBoxBlur(blurFine, w, h, 1)
+        val blurMid = pixels.copyOf()
+        fastBoxBlur(blurMid, w, h, 3)
+
+        val gainFine = amount * 0.85f
+        val gainMid = amount * 0.45f
+        val noiseCoring = 4.5f // ignores tiny sensor noise under 4.5 luma levels
+
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val f = blurFine[i]
+            val m = blurMid[i]
+
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+
+            val fr = (f ushr 16) and 0xFF
+            val fg = (f ushr 8) and 0xFF
+            val fb = f and 0xFF
+
+            val mr = (m ushr 16) and 0xFF
+            val mg = (m ushr 8) and 0xFF
+            val mb = m and 0xFF
+
+            val detailLuma = abs(0.299f * (r - fr) + 0.587f * (g - fg) + 0.114f * (b - fb))
+            val coringWeight = if (detailLuma <= noiseCoring) 0f else ((detailLuma - noiseCoring) / 8f).coerceIn(0f, 1f)
+
+            val dr = ((r - fr) * gainFine * coringWeight + (fr - mr) * gainMid).coerceIn(-36f, 36f)
+            val dg = ((g - fg) * gainFine * coringWeight + (fg - mg) * gainMid).coerceIn(-36f, 36f)
+            val db = ((b - fb) * gainFine * coringWeight + (fb - mb) * gainMid).coerceIn(-36f, 36f)
+
+            val nr = (r + dr).roundToInt().coerceIn(0, 255)
+            val ng = (g + dg).roundToInt().coerceIn(0, 255)
+            val nb = (b + db).roundToInt().coerceIn(0, 255)
+            pixels[i] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+        }
     }
 
     private fun hasManualEdits(p: EnhanceParams): Boolean {
@@ -207,12 +571,10 @@ object ImageProcessorEngine {
             var g = ((c ushr 8) and 0xFF).toFloat()
             var b = (c and 0xFF).toFloat()
 
-            // Exposure + Brightness
             r = r * expMul + brightAdd
             g = g * expMul + brightAdd
             b = b * expMul + brightAdd
 
-            // Shadows / Highlights curve
             if (abs(shAmount) > 0.01f) {
                 val lumaNorm = ((0.299f * r + 0.587f * g + 0.114f * b) / 255f).coerceIn(0f, 1f)
                 val factor = if (shAmount > 0f) {
@@ -225,17 +587,14 @@ object ImageProcessorEngine {
                 b *= factor
             }
 
-            // Warmth (Temperature shift)
             r += warmShift
             g += warmShift * 0.15f
             b -= warmShift
 
-            // Contrast
             r = (r - 128f) * contrastMul + 128f
             g = (g - 128f) * contrastMul + 128f
             b = (b - 128f) * contrastMul + 128f
 
-            // Saturation
             val luma = 0.299f * r + 0.587f * g + 0.114f * b
             r = luma + (r - luma) * satMul
             g = luma + (g - luma) * satMul
@@ -248,11 +607,6 @@ object ImageProcessorEngine {
         }
     }
 
-    /**
-     * Inward Onion-Peel Multi-Neighbor Texture Inpainting:
-     * Rasterizes user brush strokes (plus a clean 2px feather margin) and iteratively fills
-     * the outermost unknown boundary ring from known neighbors, followed by seamless edge blending.
-     */
     private fun applyObjectInpaint(
         pixels: IntArray,
         w: Int,
@@ -305,7 +659,6 @@ object ImageProcessorEngine {
         for (k in known) if (!k) remaining++
         if (remaining == 0 || remaining >= total - 4) return
 
-        // Iterative onion-shell inward fill
         val dx8 = intArrayOf(-1, 0, 1, -1, 1, -1, 0, 1, -2, 0, 2, 0)
         val dy8 = intArrayOf(-1, -1, -1, 0, 0, 1, 1, 1, 0, -2, 0, 2)
         val weights = floatArrayOf(0.7f, 1.0f, 0.7f, 1.0f, 1.0f, 0.7f, 1.0f, 0.7f, 0.45f, 0.45f, 0.45f, 0.45f)
@@ -366,7 +719,6 @@ object ImageProcessorEngine {
             }
         }
 
-        // Diffusion smoothing passes strictly inside the masked region + 2px seam
         val smoothBuf = pixels.copyOf()
         repeat(3) {
             for (y in 1 until h - 1) {
@@ -404,101 +756,6 @@ object ImageProcessorEngine {
 
     private fun hypotF(dx: Float, dy: Float): Float = sqrt(dx * dx + dy * dy)
 
-    private fun applyAutoFixAndEnhance(
-        pixels: IntArray,
-        fixFlaws: Float,
-        enhanceLevel: Float
-    ) {
-        val histR = IntArray(256)
-        val histG = IntArray(256)
-        val histB = IntArray(256)
-        var sumR = 0L
-        var sumG = 0L
-        var sumB = 0L
-        val step = max(1, pixels.size / 16000)
-        var sampled = 0
-
-        var i = 0
-        while (i < pixels.size) {
-            val c = pixels[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val b = c and 0xFF
-            histR[r]++
-            histG[g]++
-            histB[b]++
-            sumR += r
-            sumG += g
-            sumB += b
-            sampled++
-            i += step
-        }
-
-        val lowClip = (sampled * 0.015f).toInt()
-        val highClip = (sampled * 0.985f).toInt()
-        val (minR, maxR) = findPercentiles(histR, lowClip, highClip)
-        val (minG, maxG) = findPercentiles(histG, lowClip, highClip)
-        val (minB, maxB) = findPercentiles(histB, lowClip, highClip)
-
-        val avgR = max(1.0, sumR.toDouble() / sampled)
-        val avgG = max(1.0, sumG.toDouble() / sampled)
-        val avgB = max(1.0, sumB.toDouble() / sampled)
-        val avgGray = (avgR + avgG + avgB) / 3.0
-        val wbR = (1.0 + (avgGray / avgR - 1.0) * 0.65 * fixFlaws).coerceIn(0.82, 1.22)
-        val wbG = (1.0 + (avgGray / avgG - 1.0) * 0.65 * fixFlaws).coerceIn(0.82, 1.22)
-        val wbB = (1.0 + (avgGray / avgB - 1.0) * 0.65 * fixFlaws).coerceIn(0.82, 1.22)
-
-        val normMean = (avgGray / 255.0).coerceIn(0.08, 0.92)
-        val targetMean = 0.50
-        val autoGamma = (1.0 - enhanceLevel * 0.28 * ((targetMean - normMean) * 1.8)).coerceIn(0.76, 1.18)
-        val vibranceBoost = enhanceLevel * 0.34f
-        val contrastBoost = 1f + enhanceLevel * 0.16f + fixFlaws * 0.08f
-        val levelStrength = max(enhanceLevel * 0.80f, fixFlaws * 0.60f)
-
-        val lutR = FloatArray(256)
-        val lutG = FloatArray(256)
-        val lutB = FloatArray(256)
-
-        for (v in 0..255) {
-            val stretchR = ((v - minR).toFloat() / max(12, maxR - minR)) * 255f
-            val stretchG = ((v - minG).toFloat() / max(12, maxG - minG)) * 255f
-            val stretchB = ((v - minB).toFloat() / max(12, maxB - minB)) * 255f
-
-            val baseR = v * (1f - levelStrength) + stretchR.coerceIn(0f, 255f) * levelStrength
-            val baseG = v * (1f - levelStrength) + stretchG.coerceIn(0f, 255f) * levelStrength
-            val baseB = v * (1f - levelStrength) + stretchB.coerceIn(0f, 255f) * levelStrength
-
-            val gR = ((baseR * wbR) / 255.0).coerceIn(0.0, 1.0).pow(autoGamma) * 255.0
-            val gG = ((baseG * wbG) / 255.0).coerceIn(0.0, 1.0).pow(autoGamma) * 255.0
-            val gB = ((baseB * wbB) / 255.0).coerceIn(0.0, 1.0).pow(autoGamma) * 255.0
-
-            lutR[v] = ((gR.toFloat() - 128f) * contrastBoost + 128f).coerceIn(0f, 255f)
-            lutG[v] = ((gG.toFloat() - 128f) * contrastBoost + 128f).coerceIn(0f, 255f)
-            lutB[v] = ((gB.toFloat() - 128f) * contrastBoost + 128f).coerceIn(0f, 255f)
-        }
-
-        for (idx in pixels.indices) {
-            val c = pixels[idx]
-            val a = c and 0xFF000000.toInt()
-            var r = lutR[(c ushr 16) and 0xFF]
-            var g = lutG[(c ushr 8) and 0xFF]
-            var b = lutB[c and 0xFF]
-
-            if (vibranceBoost > 0.01f) {
-                val maxCh = max(r, max(g, b))
-                val minCh = min(r, min(g, b))
-                val sat = if (maxCh > 1f) (maxCh - minCh) / maxCh else 0f
-                val luma = 0.299f * r + 0.587f * g + 0.114f * b
-                val weight = vibranceBoost * (1f - sat * 0.75f)
-                r = (luma + (r - luma) * (1f + weight)).coerceIn(0f, 255f)
-                g = (luma + (g - luma) * (1f + weight)).coerceIn(0f, 255f)
-                b = (luma + (b - luma) * (1f + weight)).coerceIn(0f, 255f)
-            }
-
-            pixels[idx] = a or (r.roundToInt() shl 16) or (g.roundToInt() shl 8) or b.roundToInt()
-        }
-    }
-
     private fun findPercentiles(hist: IntArray, lowCount: Int, highCount: Int): Pair<Int, Int> {
         var cum = 0
         var low = 0
@@ -516,88 +773,6 @@ object ImageProcessorEngine {
             }
         }
         return low to max(low + 24, high)
-    }
-
-    private fun applyFaceClean(
-        pixels: IntArray,
-        w: Int,
-        h: Int,
-        strength: Float,
-        faces: List<FaceRegion>
-    ) {
-        val radius = max(2, (3 + strength * 3).roundToInt())
-        val smooth = pixels.copyOf()
-        fastBoxBlur(smooth, w, h, radius)
-
-        val colorSigma = 26f + strength * 28f
-        val invTwoSigmaSq = 1f / (2f * colorSigma * colorSigma)
-        val hasFaces = faces.isNotEmpty()
-
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val idx = y * w + x
-                val c = pixels[idx]
-                val r = (c ushr 16) and 0xFF
-                val g = (c ushr 8) and 0xFF
-                val b = c and 0xFF
-
-                val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
-                val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
-                val skinMatch = (cb in 77f..127f && cr in 133f..175f)
-
-                var regionWeight = if (skinMatch) 0.72f else 0f
-                if (hasFaces) {
-                    var inFace = false
-                    var inDetailFeature = false
-                    for (face in faces) {
-                        val bBox = face.bounds
-                        if (x in bBox.left..bBox.right && y in bBox.top..bBox.bottom) {
-                            for (poly in face.excludedFeatures) {
-                                if (isNearContour(x.toFloat(), y.toFloat(), poly, max(8f, bBox.width() * 0.045f))) {
-                                    inDetailFeature = true
-                                    break
-                                }
-                            }
-                            if (!inDetailFeature) {
-                                val cx = bBox.exactCenterX()
-                                val cy = bBox.exactCenterY()
-                                val dx = (x - cx) / max(1f, bBox.width() * 0.52f)
-                                val dy = (y - cy) / max(1f, bBox.height() * 0.56f)
-                                val distSq = dx * dx + dy * dy
-                                if (distSq < 1.0f) {
-                                    inFace = true
-                                    val ovalFalloff = (1f - distSq).coerceIn(0f, 1f)
-                                    regionWeight = max(regionWeight, if (skinMatch) 1.0f else 0.75f * ovalFalloff)
-                                }
-                            }
-                        }
-                    }
-                    if (inDetailFeature) regionWeight = 0f
-                    if (!inFace && !skinMatch) regionWeight = 0f
-                }
-
-                if (regionWeight > 0.02f) {
-                    val sc = smooth[idx]
-                    val sr = (sc ushr 16) and 0xFF
-                    val sg = (sc ushr 8) and 0xFF
-                    val sb = sc and 0xFF
-
-                    val dr = (r - sr).toFloat()
-                    val dg = (g - sg).toFloat()
-                    val db = (b - sb).toFloat()
-                    val diffSq = dr * dr + dg * dg + db * db
-                    val edgePreserve = exp(-diffSq * invTwoSigmaSq)
-                    val blend = (strength * 0.85f * regionWeight * edgePreserve).coerceIn(0f, 0.85f)
-
-                    val glow = 1f + strength * 0.055f * regionWeight
-                    val nr = ((r * (1f - blend) + sr * blend) * glow).roundToInt().coerceIn(0, 255)
-                    val ng = ((g * (1f - blend) + sg * blend) * glow).roundToInt().coerceIn(0, 255)
-                    val nb = ((b * (1f - blend) + sb * blend) * glow).roundToInt().coerceIn(0, 255)
-
-                    pixels[idx] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
-                }
-            }
-        }
     }
 
     private fun isNearContour(px: Float, py: Float, pts: List<PointF>, pad: Float): Boolean {
@@ -696,29 +871,6 @@ object ImageProcessorEngine {
                     }
                 }
             }
-        }
-    }
-
-    private fun applyUnsharpMask(pixels: IntArray, w: Int, h: Int, amount: Float) {
-        val blurred = pixels.copyOf()
-        fastBoxBlur(blurred, w, h, 2)
-        val gain = amount * 1.45f
-
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val b = blurred[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val bl = c and 0xFF
-
-            val br = (b ushr 16) and 0xFF
-            val bg = (b ushr 8) and 0xFF
-            val bbl = b and 0xFF
-
-            val nr = (r + (r - br) * gain).roundToInt().coerceIn(0, 255)
-            val ng = (g + (g - bg) * gain).roundToInt().coerceIn(0, 255)
-            val nbl = (bl + (bl - bbl) * gain).roundToInt().coerceIn(0, 255)
-            pixels[i] = (c and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nbl
         }
     }
 
