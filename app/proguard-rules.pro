@@ -1,0 +1,9 @@
+-keepattributes *Annotation*
+-keep class com.mn.enhance.** { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.** { *; }
+-keep class com.google.android.datatransport.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn javax.annotation.**
+-dontwarn org.checkerframework.**

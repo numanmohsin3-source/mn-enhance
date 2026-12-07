@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Glowing studio aperture lens frame -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="4.5"
+        android:pathData="M54,22 A32,32 0 1,1 53.99,22 Z" />
+    <!-- Inner prism ring -->
+    <path
+        android:fillColor="#1E293B"
+        android:strokeColor="#A855F7"
+        android:strokeWidth="2.5"
+        android:pathData="M54,32 A22,22 0 1,1 53.99,32 Z" />
+    <!-- Magic AI Sparkle Star -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M54,36 L58.2,49.8 L72,54 L58.2,58.2 L54,72 L49.8,58.2 L36,54 L49.8,49.8 Z" />
+    <!-- Secondary small sparkle (vector badge) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M75,27 L77,32.5 L82.5,34.5 L77,36.5 L75,42 L73,36.5 L67.5,34.5 L73,32.5 Z" />
+</vector>
