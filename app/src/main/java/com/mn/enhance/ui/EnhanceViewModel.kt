@@ -3,14 +3,18 @@ package com.mn.enhance.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mn.enhance.engine.AiAnalysisCache
 import com.mn.enhance.engine.ImageProcessorEngine
 import com.mn.enhance.engine.VectorSvgConverter
+import com.mn.enhance.model.BgBackdropMode
+import com.mn.enhance.model.BrushStroke
 import com.mn.enhance.model.EnhanceParams
 import com.mn.enhance.model.StudioTab
 import com.mn.enhance.model.TrendingFilter
@@ -35,6 +39,9 @@ data class EnhanceUiState(
     val params: EnhanceParams = EnhanceParams(),
     val vectorResult: VectorResult? = null,
     val aiCache: AiAnalysisCache? = null,
+    val isObjectSelectMode: Boolean = false,
+    val brushSizeNorm: Float = 0.045f,
+    val pendingStrokes: List<BrushStroke> = emptyList(),
     val isProcessing: Boolean = false,
     val isAnalyzingAi: Boolean = false,
     val statusMessage: String? = null,
@@ -50,18 +57,20 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun loadImageFromUri(uri: Uri) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isProcessing = true, statusMessage = "Loading photo...") }
-            val loaded = withContext(Dispatchers.IO) { decodeOrientedBitmaps(uri) }
-            if (loaded == null) {
+            _uiState.update { it.copy(isProcessing = true, statusMessage = "Importing photo...") }
+            val result = withContext(Dispatchers.IO) { decodeOrientedBitmaps(uri) }
+            val pair = result.getOrNull()
+            if (pair == null) {
+                val reason = result.exceptionOrNull()?.localizedMessage ?: "Unsupported format or denied access"
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
-                        statusMessage = "Unable to decode selected image."
+                        statusMessage = "Import error: $reason"
                     )
                 }
                 return@launch
             }
-            val (previewSrc, highResSrc) = loaded
+            val (previewSrc, highResSrc) = pair
             _uiState.update {
                 it.copy(
                     originalBitmap = previewSrc,
@@ -70,54 +79,180 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
                     params = EnhanceParams(),
                     vectorResult = null,
                     aiCache = null,
+                    pendingStrokes = emptyList(),
+                    isObjectSelectMode = false,
                     isProcessing = false,
                     isAnalyzingAi = true,
-                    statusMessage = "Detecting subject & faces offline..."
+                    statusMessage = "Photo loaded (${previewSrc.width}x${previewSrc.height}) • Analyzing AI..."
                 )
             }
 
-            // Analyze with on-device ML Kit once per loaded photo
-            val cache = ImageProcessorEngine.analyzeImage(previewSrc)
-            val faceSummary = if (cache.faces.isNotEmpty()) "${cache.faces.size} face(s)" else "skin-tone ready"
-            val subjectSummary = if (cache.hasClearSubject) "subject isolated" else "studio bokeh ready"
-            _uiState.update {
-                it.copy(
-                    aiCache = cache,
-                    isAnalyzingAi = false,
-                    statusMessage = "AI Ready • $subjectSummary • $faceSummary"
-                )
-            }
+            runAiAnalysis(previewSrc)
+        }
+    }
+
+    private suspend fun runAiAnalysis(bitmap: Bitmap) {
+        val cache = ImageProcessorEngine.analyzeImage(bitmap)
+        val faceSummary = if (cache.faces.isNotEmpty()) "${cache.faces.size} face(s)" else "skin-tone ready"
+        val subjectSummary = if (cache.hasClearSubject) "subject isolated" else "studio mask ready"
+        _uiState.update {
+            it.copy(
+                aiCache = cache,
+                isAnalyzingAi = false,
+                statusMessage = "AI Ready • $subjectSummary • $faceSummary"
+            )
         }
     }
 
     fun selectTab(tab: StudioTab) {
-        _uiState.update { it.copy(activeTab = tab) }
+        _uiState.update { cur ->
+            val autoSelectMode = when {
+                tab == StudioTab.OBJECT_REMOVE -> true
+                cur.activeTab == StudioTab.OBJECT_REMOVE && tab != StudioTab.OBJECT_REMOVE -> false
+                else -> cur.isObjectSelectMode
+            }
+            cur.copy(activeTab = tab, isObjectSelectMode = autoSelectMode)
+        }
     }
 
-    fun applyAutoFixPreset() {
+    // 1-Tap Auto Enhancement button (can be clicked anytime from top/dock!)
+    fun applyAutoEnhanceOneTap() {
         val current = _uiState.value.params
         updateParams(
             current.copy(
-                enhanceLevel = 0.68f,
-                fixFlaws = 0.65f,
-                sharpenLevel = 0.42f,
-                faceCleanLevel = 0.52f,
-                bgBlurLevel = max(current.bgBlurLevel, 0.40f),
+                enhanceLevel = 0.78f,
+                fixFlaws = 0.70f,
+                sharpenLevel = 0.45f,
+                faceCleanLevel = if (current.faceCleanLevel > 0.05f) current.faceCleanLevel else 0.48f,
                 vectorEnabled = false
             )
         )
+        _uiState.update { it.copy(statusMessage = "Auto Enhancement applied!") }
     }
 
     fun resetAllEdits() {
+        _uiState.update { it.copy(pendingStrokes = emptyList(), isObjectSelectMode = false) }
         updateParams(EnhanceParams())
     }
 
+    // AI & Background controls
     fun setEnhanceLevel(v: Float) = updateParams(_uiState.value.params.copy(enhanceLevel = v))
     fun setFixFlaws(v: Float) = updateParams(_uiState.value.params.copy(fixFlaws = v))
     fun setSharpenLevel(v: Float) = updateParams(_uiState.value.params.copy(sharpenLevel = v))
-    fun setBgBlurLevel(v: Float) = updateParams(_uiState.value.params.copy(bgBlurLevel = v))
     fun setFaceCleanLevel(v: Float) = updateParams(_uiState.value.params.copy(faceCleanLevel = v))
 
+    fun setBgBlurLevel(v: Float) {
+        val cur = _uiState.value.params
+        val mode = if (v > 0.02f && cur.bgBackdrop == BgBackdropMode.NONE) BgBackdropMode.BLUR else cur.bgBackdrop
+        updateParams(cur.copy(bgBlurLevel = v, bgBackdrop = mode))
+    }
+
+    fun setBgBackdrop(mode: BgBackdropMode) {
+        val cur = _uiState.value.params
+        val newBlur = when {
+            mode == BgBackdropMode.BLUR && cur.bgBlurLevel < 0.35f -> 0.60f
+            mode == BgBackdropMode.NONE -> 0f
+            else -> cur.bgBlurLevel
+        }
+        updateParams(cur.copy(bgBackdrop = mode, bgBlurLevel = newBlur))
+    }
+
+    // Manual Edit controls
+    fun setBrightness(v: Float) = updateParams(_uiState.value.params.copy(brightness = v))
+    fun setContrast(v: Float) = updateParams(_uiState.value.params.copy(contrast = v))
+    fun setSaturation(v: Float) = updateParams(_uiState.value.params.copy(saturation = v))
+    fun setWarmth(v: Float) = updateParams(_uiState.value.params.copy(warmth = v))
+    fun setExposure(v: Float) = updateParams(_uiState.value.params.copy(exposure = v))
+    fun setShadowsHighlights(v: Float) = updateParams(_uiState.value.params.copy(shadowsHighlights = v))
+
+    fun rotate90() {
+        transformSourceBitmaps { bmp ->
+            val m = Matrix().apply { postRotate(90f) }
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        }
+    }
+
+    fun flipHorizontal() {
+        transformSourceBitmaps { bmp ->
+            val m = Matrix().apply { preScale(-1f, 1f) }
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        }
+    }
+
+    private fun transformSourceBitmaps(transform: (Bitmap) -> Bitmap) {
+        val prev = _uiState.value.originalBitmap ?: return
+        val hi = _uiState.value.highResSourceBitmap ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProcessing = true) }
+            val (newPrev, newHi) = withContext(Dispatchers.Default) {
+                transform(prev) to transform(hi)
+            }
+            val resetStrokesParams = _uiState.value.params.copy(appliedEraseStrokes = emptyList())
+            _uiState.update {
+                it.copy(
+                    originalBitmap = newPrev,
+                    highResSourceBitmap = newHi,
+                    pendingStrokes = emptyList(),
+                    params = resetStrokesParams,
+                    aiCache = null,
+                    isAnalyzingAi = true
+                )
+            }
+            updateParams(resetStrokesParams)
+            runAiAnalysis(newPrev)
+        }
+    }
+
+    // Object Removal Selection & Erase controls
+    fun toggleObjectSelectMode(enabled: Boolean) {
+        _uiState.update { it.copy(isObjectSelectMode = enabled) }
+    }
+
+    fun setBrushSizeNorm(size: Float) {
+        _uiState.update { it.copy(brushSizeNorm = size.coerceIn(0.015f, 0.12f)) }
+    }
+
+    fun addPendingStroke(points: List<Pair<Float, Float>>) {
+        if (points.isEmpty()) return
+        val stroke = BrushStroke(points = points, radiusNorm = _uiState.value.brushSizeNorm)
+        _uiState.update { it.copy(pendingStrokes = it.pendingStrokes + stroke) }
+    }
+
+    fun undoPendingStroke() {
+        _uiState.update { cur ->
+            if (cur.pendingStrokes.isNotEmpty()) {
+                cur.copy(pendingStrokes = cur.pendingStrokes.dropLast(1))
+            } else if (cur.params.appliedEraseStrokes.isNotEmpty()) {
+                val updated = cur.params.copy(appliedEraseStrokes = cur.params.appliedEraseStrokes.dropLast(1))
+                cur.copy(params = updated).also { updateParams(updated) }
+            } else {
+                cur
+            }
+        }
+    }
+
+    fun clearObjectSelection() {
+        _uiState.update { it.copy(pendingStrokes = emptyList()) }
+    }
+
+    fun removeSelectedObject() {
+        val cur = _uiState.value
+        if (cur.pendingStrokes.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "First paint over the object you want to remove!") }
+            return
+        }
+        val combined = cur.params.appliedEraseStrokes + cur.pendingStrokes
+        _uiState.update {
+            it.copy(
+                pendingStrokes = emptyList(),
+                isObjectSelectMode = false,
+                statusMessage = "Removing selected object smoothly..."
+            )
+        }
+        updateParams(cur.params.copy(appliedEraseStrokes = combined))
+    }
+
+    // Filters & Vector SVG controls
     fun setFilter(filter: TrendingFilter) {
         updateParams(_uiState.value.params.copy(filter = filter, vectorEnabled = false))
     }
@@ -147,7 +282,7 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
         val orig = _uiState.value.originalBitmap ?: return
         renderJob?.cancel()
         renderJob = viewModelScope.launch {
-            delay(55L)
+            delay(50L)
             _uiState.update { it.copy(isProcessing = true) }
             val processed = ImageProcessorEngine.process(orig, newParams, _uiState.value.aiCache)
             if (newParams.vectorEnabled) {
@@ -218,38 +353,82 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun decodeOrientedBitmaps(uri: Uri): Pair<Bitmap, Bitmap>? {
-        val ctx = getApplication<Application>()
-        val resolver = ctx.contentResolver
+    private fun decodeOrientedBitmaps(uri: Uri): Result<Pair<Bitmap, Bitmap>> {
+        val resolver = getApplication<Application>().contentResolver
 
-        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOpts)
-        } ?: return null
-
-        val srcMax = max(boundsOpts.outWidth, boundsOpts.outHeight)
-        if (srcMax <= 0) return null
-
-        val hiSample = computeSampleSize(srcMax, 1920)
-        val hiOpts = BitmapFactory.Options().apply {
-            inSampleSize = hiSample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+        // Preferred API 28+ ImageDecoder: handles JPEG, PNG, WebP, HEIC, Ultra HDR & EXIF rotation natively
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decodedRes = runCatching {
+                val source = ImageDecoder.createSource(resolver, uri)
+                val fullBmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = false
+                    val w = info.size.width
+                    val h = info.size.height
+                    val longest = max(w, h)
+                    if (longest > 1800 && longest > 0) {
+                        val ratio = 1800f / longest.toFloat()
+                        decoder.setTargetSize(
+                            max(1, (w * ratio).roundToInt()),
+                            max(1, (h * ratio).roundToInt())
+                        )
+                    }
+                }
+                val softwareHi = ensureSoftwareArgb8888(fullBmp)
+                val preview = scaleDownIfNeeded(softwareHi, 960)
+                preview to softwareHi
+            }
+            if (decodedRes.isSuccess) return decodedRes
         }
-        val decoded = resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, hiOpts)
-        } ?: return null
 
-        val orientation = resolver.openInputStream(uri)?.use { stream ->
-            ExifInterface(stream).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        } ?: ExifInterface.ORIENTATION_NORMAL
+        // Fallback (API 26-27 or OEM stream edge cases): Fixed BitmapFactory (NO ?.use { null } ?: return bug!)
+        return runCatching {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            }
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
+                resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, boundsOpts)
+                }
+            }
+            val srcMax = max(boundsOpts.outWidth, boundsOpts.outHeight)
+            if (srcMax <= 0) error("Could not read image dimensions")
 
-        val orientedHi = applyExifRotation(decoded, orientation)
-        val preview = scaleDownIfNeeded(orientedHi, 960)
-        val hiCapped = scaleDownIfNeeded(orientedHi, 1800)
-        return preview to hiCapped
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = computeSampleSize(srcMax, 1800)
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                BitmapFactory.decodeFileDescriptor(pfd.fileDescriptor, null, decodeOpts)
+            } ?: error("Failed to decode bitmap stream")
+
+            val orientation = runCatching {
+                resolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            val oriented = applyExifRotation(ensureSoftwareArgb8888(decoded), orientation)
+            val hiCapped = scaleDownIfNeeded(oriented, 1800)
+            val preview = scaleDownIfNeeded(hiCapped, 960)
+            preview to hiCapped
+        }
+    }
+
+    private fun ensureSoftwareArgb8888(bmp: Bitmap): Bitmap {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == Bitmap.Config.HARDWARE) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false)
+        } else if (bmp.config != Bitmap.Config.ARGB_8888) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            bmp
+        }
     }
 
     private fun computeSampleSize(maxDim: Int, targetMax: Int): Int {

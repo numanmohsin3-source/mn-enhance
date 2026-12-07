@@ -10,6 +10,8 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.mn.enhance.model.BgBackdropMode
+import com.mn.enhance.model.BrushStroke
 import com.mn.enhance.model.EnhanceParams
 import com.mn.enhance.model.TrendingFilter
 import kotlinx.coroutines.Dispatchers
@@ -83,10 +85,10 @@ object ImageProcessorEngine {
                             for (i in arr.indices) {
                                 val v = buf.float.coerceIn(0f, 1f)
                                 arr[i] = v
-                                if (v > 0.55f) fgPixels++
+                                if (v > 0.50f) fgPixels++
                             }
                             val ratio = fgPixels.toFloat() / max(1, arr.size).toFloat()
-                            val clearSubject = ratio in 0.03f..0.93f
+                            val clearSubject = ratio in 0.02f..0.95f
                             if (cont.isActive) cont.resume(QuadMask(arr, w, h, clearSubject))
                         } catch (_: Throwable) {
                             if (cont.isActive) cont.resume(QuadMask(FloatArray(0), 0, 0, false))
@@ -141,33 +143,266 @@ object ImageProcessorEngine {
         val pixels = IntArray(total)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 1. Face Clean / Skin Retouch (runs before sharpening so pores stay naturally smooth)
+        // 1. Object Removal Inpainting (first so subsequent enhancements affect repaired area seamlessly)
+        if (params.appliedEraseStrokes.isNotEmpty()) {
+            applyObjectInpaint(pixels, w, h, params.appliedEraseStrokes)
+        }
+
+        // 2. Face Clean / Skin Retouch
         if (params.faceCleanLevel > 0.01f) {
             applyFaceClean(pixels, w, h, params.faceCleanLevel, cache?.faces.orEmpty())
         }
 
-        // 2. Fix Image Flaws (white-balance gray-world calibration + denoise) & Auto Enhance (levels + shadow recovery + vibrance)
+        // 3. Auto Fix Flaws & AI Auto Enhancement
         if (params.fixFlaws > 0.01f || params.enhanceLevel > 0.01f) {
             applyAutoFixAndEnhance(pixels, params.fixFlaws, params.enhanceLevel)
         }
 
-        // 3. Background Bokeh Blur (using ML Kit Selfie Segmentation mask or radial fallback)
-        if (params.bgBlurLevel > 0.01f) {
-            applyBackgroundBlur(pixels, w, h, params.bgBlurLevel, cache)
+        // 4. Manual Image Edits (Exposure, Brightness, Contrast, Saturation, Warmth, Shadows/Highlights)
+        if (hasManualEdits(params)) {
+            applyManualAdjustments(pixels, params)
         }
 
-        // 4. Crisp Sharpening (Unsharp Mask)
+        // 5. Crisp Sharpening (Unsharp Mask)
         if (params.sharpenLevel > 0.01f) {
             applyUnsharpMask(pixels, w, h, params.sharpenLevel)
         }
 
-        // 5. Trending Filters
+        // 6. Trending Filters
         if (params.filter != TrendingFilter.ORIGINAL && params.filterIntensity > 0.01f) {
             applyTrendingFilter(pixels, params.filter, params.filterIntensity)
         }
 
-        Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        // 7. Background Remove / White / Studio Dark / Bokeh Blur
+        if (params.bgBackdrop != BgBackdropMode.NONE || params.bgBlurLevel > 0.01f) {
+            applyBackgroundEffect(pixels, w, h, params, cache)
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        out
     }
+
+    private fun hasManualEdits(p: EnhanceParams): Boolean {
+        return abs(p.brightness) > 0.01f ||
+            abs(p.contrast) > 0.01f ||
+            abs(p.saturation) > 0.01f ||
+            abs(p.warmth) > 0.01f ||
+            abs(p.exposure) > 0.01f ||
+            abs(p.shadowsHighlights) > 0.01f
+    }
+
+    private fun applyManualAdjustments(pixels: IntArray, params: EnhanceParams) {
+        val expMul = 2.0.pow(params.exposure.toDouble()).toFloat()
+        val brightAdd = params.brightness * 65f
+        val contrastMul = (1f + params.contrast * 0.65f).coerceIn(0.3f, 2.0f)
+        val satMul = (1f + params.saturation).coerceIn(0f, 2.2f)
+        val warmShift = params.warmth * 34f
+        val shAmount = params.shadowsHighlights
+
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val a = c and 0xFF000000.toInt()
+            var r = ((c ushr 16) and 0xFF).toFloat()
+            var g = ((c ushr 8) and 0xFF).toFloat()
+            var b = (c and 0xFF).toFloat()
+
+            // Exposure + Brightness
+            r = r * expMul + brightAdd
+            g = g * expMul + brightAdd
+            b = b * expMul + brightAdd
+
+            // Shadows / Highlights curve
+            if (abs(shAmount) > 0.01f) {
+                val lumaNorm = ((0.299f * r + 0.587f * g + 0.114f * b) / 255f).coerceIn(0f, 1f)
+                val factor = if (shAmount > 0f) {
+                    1f + shAmount * 0.45f * (1f - lumaNorm)
+                } else {
+                    1f + shAmount * 0.38f * lumaNorm
+                }
+                r *= factor
+                g *= factor
+                b *= factor
+            }
+
+            // Warmth (Temperature shift)
+            r += warmShift
+            g += warmShift * 0.15f
+            b -= warmShift
+
+            // Contrast
+            r = (r - 128f) * contrastMul + 128f
+            g = (g - 128f) * contrastMul + 128f
+            b = (b - 128f) * contrastMul + 128f
+
+            // Saturation
+            val luma = 0.299f * r + 0.587f * g + 0.114f * b
+            r = luma + (r - luma) * satMul
+            g = luma + (g - luma) * satMul
+            b = luma + (b - luma) * satMul
+
+            val ir = r.roundToInt().coerceIn(0, 255)
+            val ig = g.roundToInt().coerceIn(0, 255)
+            val ib = b.roundToInt().coerceIn(0, 255)
+            pixels[i] = a or (ir shl 16) or (ig shl 8) or ib
+        }
+    }
+
+    /**
+     * Inward Onion-Peel Multi-Neighbor Texture Inpainting:
+     * Rasterizes user brush strokes (plus a clean 2px feather margin) and iteratively fills
+     * the outermost unknown boundary ring from known neighbors, followed by seamless edge blending.
+     */
+    private fun applyObjectInpaint(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        strokes: List<BrushStroke>
+    ) {
+        val total = w * h
+        val mask = BooleanArray(total)
+        val minDim = min(w, h).toFloat()
+
+        for (stroke in strokes) {
+            val rPx = max(6f, stroke.radiusNorm * minDim)
+            val rSq = rPx * rPx
+            val pts = stroke.points
+            if (pts.isEmpty()) continue
+
+            for (i in pts.indices) {
+                val p0 = pts[i]
+                val p1 = if (i + 1 < pts.size) pts[i + 1] else p0
+                val x0 = p0.first * w
+                val y0 = p0.second * h
+                val x1 = p1.first * w
+                val y1 = p1.second * h
+                val dist = hypotF(x1 - x0, y1 - y0)
+                val steps = max(1, (dist / max(2f, rPx * 0.35f)).roundToInt())
+
+                for (s in 0..steps) {
+                    val t = s.toFloat() / steps
+                    val cx = x0 + (x1 - x0) * t
+                    val cy = y0 + (y1 - y0) * t
+                    val minX = max(0, (cx - rPx).toInt())
+                    val maxX = min(w - 1, (cx + rPx).toInt())
+                    val minY = max(0, (cy - rPx).toInt())
+                    val maxY = min(h - 1, (cy + rPx).toInt())
+                    for (py in minY..maxY) {
+                        val dy = py - cy
+                        for (px in minX..maxX) {
+                            val dx = px - cx
+                            if (dx * dx + dy * dy <= rSq) {
+                                mask[py * w + px] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val known = BooleanArray(total) { !mask[it] }
+        var remaining = 0
+        for (k in known) if (!k) remaining++
+        if (remaining == 0 || remaining >= total - 4) return
+
+        // Iterative onion-shell inward fill
+        val dx8 = intArrayOf(-1, 0, 1, -1, 1, -1, 0, 1, -2, 0, 2, 0)
+        val dy8 = intArrayOf(-1, -1, -1, 0, 0, 1, 1, 1, 0, -2, 0, 2)
+        val weights = floatArrayOf(0.7f, 1.0f, 0.7f, 1.0f, 1.0f, 0.7f, 1.0f, 0.7f, 0.45f, 0.45f, 0.45f, 0.45f)
+
+        val currentBatch = ArrayList<Int>(4096)
+        val batchColors = ArrayList<Int>(4096)
+
+        var safetyIters = max(w, h)
+        while (remaining > 0 && safetyIters-- > 0) {
+            currentBatch.clear()
+            batchColors.clear()
+
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val idx = y * w + x
+                    if (known[idx]) continue
+
+                    var wSum = 0f
+                    var rSum = 0f
+                    var gSum = 0f
+                    var bSum = 0f
+                    var hasKnownNeighbor = false
+
+                    for (n in dx8.indices) {
+                        val nx = x + dx8[n]
+                        val ny = y + dy8[n]
+                        if (nx in 0 until w && ny in 0 until h) {
+                            val nIdx = ny * w + nx
+                            if (known[nIdx]) {
+                                hasKnownNeighbor = true
+                                val wt = weights[n]
+                                val c = pixels[nIdx]
+                                rSum += ((c ushr 16) and 0xFF) * wt
+                                gSum += ((c ushr 8) and 0xFF) * wt
+                                bSum += (c and 0xFF) * wt
+                                wSum += wt
+                            }
+                        }
+                    }
+
+                    if (hasKnownNeighbor && wSum > 0f) {
+                        val origA = pixels[idx] and 0xFF000000.toInt()
+                        val nr = (rSum / wSum).roundToInt().coerceIn(0, 255)
+                        val ng = (gSum / wSum).roundToInt().coerceIn(0, 255)
+                        val nb = (bSum / wSum).roundToInt().coerceIn(0, 255)
+                        currentBatch.add(idx)
+                        batchColors.add(origA or (nr shl 16) or (ng shl 8) or nb)
+                    }
+                }
+            }
+
+            if (currentBatch.isEmpty()) break
+            for (b in currentBatch.indices) {
+                val pIdx = currentBatch[b]
+                pixels[pIdx] = batchColors[b]
+                known[pIdx] = true
+                remaining--
+            }
+        }
+
+        // Diffusion smoothing passes strictly inside the masked region + 2px seam
+        val smoothBuf = pixels.copyOf()
+        repeat(3) {
+            for (y in 1 until h - 1) {
+                for (x in 1 until w - 1) {
+                    val idx = y * w + x
+                    if (!mask[idx]) continue
+                    var rSum = 0
+                    var gSum = 0
+                    var bSum = 0
+                    var cnt = 0
+                    for (oy in -2..2) {
+                        val py = y + oy
+                        if (py !in 0 until h) continue
+                        for (ox in -2..2) {
+                            val px = x + ox
+                            if (px !in 0 until w) continue
+                            val c = pixels[py * w + px]
+                            rSum += (c ushr 16) and 0xFF
+                            gSum += (c ushr 8) and 0xFF
+                            bSum += c and 0xFF
+                            cnt++
+                        }
+                    }
+                    if (cnt > 0) {
+                        val a = pixels[idx] and 0xFF000000.toInt()
+                        smoothBuf[idx] = a or ((rSum / cnt) shl 16) or ((gSum / cnt) shl 8) or (bSum / cnt)
+                    }
+                }
+            }
+            for (i in 0 until total) {
+                if (mask[i]) pixels[i] = smoothBuf[i]
+            }
+        }
+    }
+
+    private fun hypotF(dx: Float, dy: Float): Float = sqrt(dx * dx + dy * dy)
 
     private fun applyAutoFixAndEnhance(
         pixels: IntArray,
@@ -205,7 +440,6 @@ object ImageProcessorEngine {
         val (minG, maxG) = findPercentiles(histG, lowClip, highClip)
         val (minB, maxB) = findPercentiles(histB, lowClip, highClip)
 
-        // Gray-world white balance gains for fixing tint flaws
         val avgR = max(1.0, sumR.toDouble() / sampled)
         val avgG = max(1.0, sumG.toDouble() / sampled)
         val avgB = max(1.0, sumB.toDouble() / sampled)
@@ -214,7 +448,6 @@ object ImageProcessorEngine {
         val wbG = (1.0 + (avgGray / avgG - 1.0) * 0.65 * fixFlaws).coerceIn(0.82, 1.22)
         val wbB = (1.0 + (avgGray / avgB - 1.0) * 0.65 * fixFlaws).coerceIn(0.82, 1.22)
 
-        // Auto exposure / shadow recovery gamma based on mean brightness
         val normMean = (avgGray / 255.0).coerceIn(0.08, 0.92)
         val targetMean = 0.50
         val autoGamma = (1.0 - enhanceLevel * 0.28 * ((targetMean - normMean) * 1.8)).coerceIn(0.76, 1.18)
@@ -308,7 +541,6 @@ object ImageProcessorEngine {
                 val g = (c ushr 8) and 0xFF
                 val b = c and 0xFF
 
-                // Skin likelihood weight via YCbCr
                 val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
                 val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
                 val skinMatch = (cb in 77f..127f && cr in 133f..175f)
@@ -320,7 +552,6 @@ object ImageProcessorEngine {
                     for (face in faces) {
                         val bBox = face.bounds
                         if (x in bBox.left..bBox.right && y in bBox.top..bBox.bottom) {
-                            // Keep eyes & lips crisp so portraits never look plasticky
                             for (poly in face.excludedFeatures) {
                                 if (isNearContour(x.toFloat(), y.toFloat(), poly, max(8f, bBox.width() * 0.045f))) {
                                     inDetailFeature = true
@@ -355,11 +586,9 @@ object ImageProcessorEngine {
                     val dg = (g - sg).toFloat()
                     val db = (b - sb).toFloat()
                     val diffSq = dr * dr + dg * dg + db * db
-                    // Edge-preserving bilateral weight protects hairlines, nostrils, glasses
                     val edgePreserve = exp(-diffSq * invTwoSigmaSq)
                     val blend = (strength * 0.85f * regionWeight * edgePreserve).coerceIn(0f, 0.85f)
 
-                    // Subtle healthy brighten & clarity boost on cleaned skin
                     val glow = 1f + strength * 0.055f * regionWeight
                     val nr = ((r * (1f - blend) + sr * blend) * glow).roundToInt().coerceIn(0, 255)
                     val ng = ((g * (1f - blend) + sg * blend) * glow).roundToInt().coerceIn(0, 255)
@@ -386,23 +615,30 @@ object ImageProcessorEngine {
         return px in (minX - pad)..(maxX + pad) && py in (minY - pad)..(maxY + pad)
     }
 
-    private fun applyBackgroundBlur(
+    private fun applyBackgroundEffect(
         pixels: IntArray,
         w: Int,
         h: Int,
-        level: Float,
+        params: EnhanceParams,
         cache: AiAnalysisCache?
     ) {
-        val radius = max(3, (4 + level * max(w, h) * 0.018f).roundToInt().coerceAtMost(28))
-        val blurred = pixels.copyOf()
-        // Double box blur produces smooth optical lens bokeh
-        fastBoxBlur(blurred, w, h, radius)
-        fastBoxBlur(blurred, w, h, max(2, radius / 2))
-
         val useMlMask = cache != null && cache.hasClearSubject && cache.maskWidth > 0 && cache.maskHeight > 0
         val mw = cache?.maskWidth ?: 0
         val mh = cache?.maskHeight ?: 0
         val mask = cache?.fgMask
+
+        val mode = if (params.bgBackdrop != BgBackdropMode.NONE) params.bgBackdrop else BgBackdropMode.BLUR
+        val blurAmt = if (mode == BgBackdropMode.BLUR) max(0.35f, params.bgBlurLevel) else params.bgBlurLevel
+
+        val blurred: IntArray? = if (mode == BgBackdropMode.BLUR || blurAmt > 0.01f) {
+            val radius = max(3, (4 + blurAmt * max(w, h) * 0.018f).roundToInt().coerceAtMost(28))
+            pixels.copyOf().also {
+                fastBoxBlur(it, w, h, radius)
+                fastBoxBlur(it, w, h, max(2, radius / 2))
+            }
+        } else {
+            null
+        }
 
         for (y in 0 until h) {
             val my = if (useMlMask) ((y.toFloat() / h) * (mh - 1)).roundToInt().coerceIn(0, mh - 1) else 0
@@ -410,32 +646,54 @@ object ImageProcessorEngine {
                 val idx = y * w + x
                 val fgProb = if (useMlMask && mask != null) {
                     val mx = ((x.toFloat() / w) * (mw - 1)).roundToInt().coerceIn(0, mw - 1)
-                    // Crisp smoothstep around subject edge
                     val raw = mask[my * mw + mx]
-                    ((raw - 0.30f) / 0.45f).coerceIn(0f, 1f)
+                    ((raw - 0.28f) / 0.44f).coerceIn(0f, 1f)
                 } else {
-                    // Radial studio focus fallback for non-person objects/landscapes
                     val dx = (x - w * 0.5f) / (w * 0.36f)
                     val dy = (y - h * 0.48f) / (h * 0.38f)
                     val d = sqrt(dx * dx + dy * dy)
                     (1f - ((d - 0.65f) / 0.70f)).coerceIn(0f, 1f)
                 }
 
-                val bgWeight = (1f - fgProb)
-                if (bgWeight > 0.01f) {
-                    val orig = pixels[idx]
-                    val blr = blurred[idx]
-                    val or = (orig ushr 16) and 0xFF
-                    val og = (orig ushr 8) and 0xFF
-                    val ob = orig and 0xFF
-                    val br = (blr ushr 16) and 0xFF
-                    val bg = (blr ushr 8) and 0xFF
-                    val bb = blr and 0xFF
+                val bgWeight = 1f - fgProb
+                val orig = pixels[idx]
+                val or = (orig ushr 16) and 0xFF
+                val og = (orig ushr 8) and 0xFF
+                val ob = orig and 0xFF
 
-                    val nr = (or + (br - or) * bgWeight).roundToInt().coerceIn(0, 255)
-                    val ng = (og + (bg - og) * bgWeight).roundToInt().coerceIn(0, 255)
-                    val nb = (ob + (bb - ob) * bgWeight).roundToInt().coerceIn(0, 255)
-                    pixels[idx] = (orig and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+                when (mode) {
+                    BgBackdropMode.TRANSPARENT -> {
+                        val alpha = (fgProb * 255f).roundToInt().coerceIn(0, 255)
+                        pixels[idx] = (alpha shl 24) or (or shl 16) or (og shl 8) or ob
+                    }
+                    BgBackdropMode.WHITE -> {
+                        if (bgWeight > 0.01f) {
+                            val nr = (or + (255 - or) * bgWeight).roundToInt().coerceIn(0, 255)
+                            val ng = (og + (255 - og) * bgWeight).roundToInt().coerceIn(0, 255)
+                            val nb = (ob + (255 - ob) * bgWeight).roundToInt().coerceIn(0, 255)
+                            pixels[idx] = (orig and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+                        }
+                    }
+                    BgBackdropMode.DARK -> {
+                        if (bgWeight > 0.01f) {
+                            val nr = (or + (15 - or) * bgWeight).roundToInt().coerceIn(0, 255)
+                            val ng = (og + (23 - og) * bgWeight).roundToInt().coerceIn(0, 255)
+                            val nb = (ob + (42 - ob) * bgWeight).roundToInt().coerceIn(0, 255)
+                            pixels[idx] = (orig and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+                        }
+                    }
+                    BgBackdropMode.BLUR, BgBackdropMode.NONE -> {
+                        if (bgWeight > 0.01f && blurred != null) {
+                            val blr = blurred[idx]
+                            val br = (blr ushr 16) and 0xFF
+                            val bg = (blr ushr 8) and 0xFF
+                            val bb = blr and 0xFF
+                            val nr = (or + (br - or) * bgWeight).roundToInt().coerceIn(0, 255)
+                            val ng = (og + (bg - og) * bgWeight).roundToInt().coerceIn(0, 255)
+                            val nb = (ob + (bb - ob) * bgWeight).roundToInt().coerceIn(0, 255)
+                            pixels[idx] = (orig and 0xFF000000.toInt()) or (nr shl 16) or (ng shl 8) or nb
+                        }
+                    }
                 }
             }
         }
@@ -485,18 +743,13 @@ object ImageProcessorEngine {
             when (filter) {
                 TrendingFilter.ORIGINAL -> Unit
                 TrendingFilter.CRISP_HDR -> {
-                    val sCurve = if (normLuma < 0.5f) {
-                        normLuma * 0.90f
-                    } else {
-                        1f - (1f - normLuma) * 0.88f
-                    }
+                    val sCurve = if (normLuma < 0.5f) normLuma * 0.90f else 1f - (1f - normLuma) * 0.88f
                     val scale = if (normLuma > 0.01f) sCurve / normLuma else 1f
                     fr = luma * scale + (r - luma) * 1.38f
                     fg = luma * scale + (g - luma) * 1.38f
                     fb = luma * scale + (b - luma) * 1.38f
                 }
                 TrendingFilter.TEAL_ORANGE -> {
-                    // Push shadows teal, highlights golden-orange
                     val shadowAmt = (1f - normLuma).coerceIn(0f, 1f)
                     val hiAmt = normLuma
                     fr = r + hiAmt * 26f - shadowAmt * 18f
@@ -520,7 +773,6 @@ object ImageProcessorEngine {
                     fb = mono + (b - luma) * 0.28f + 6f
                 }
                 TrendingFilter.FILM_KODAK -> {
-                    // Lifted blacks + warm vintage tone
                     fr = 16f + r * 0.96f + 10f
                     fg = 14f + g * 0.94f + 4f
                     fb = 22f + b * 0.86f
@@ -550,15 +802,11 @@ object ImageProcessorEngine {
         }
     }
 
-    /**
-     * Separable O(W*H) fast box blur.
-     */
     private fun fastBoxBlur(pixels: IntArray, w: Int, h: Int, radius: Int) {
         if (radius <= 0 || w <= 2 || h <= 2) return
         val temp = IntArray(pixels.size)
         val div = radius * 2 + 1
 
-        // Horizontal pass
         for (y in 0 until h) {
             val rowOffset = y * w
             var sumR = 0
@@ -588,7 +836,6 @@ object ImageProcessorEngine {
             }
         }
 
-        // Vertical pass
         for (x in 0 until w) {
             var sumR = 0
             var sumG = 0
