@@ -43,10 +43,12 @@ data class BrushStroke(
 data class EnhanceParams(
     val enhanceLevel: Float = 0f,
     val fixFlaws: Float = 0f,
+    val bgEnhanceLevel: Float = 0f,
     val sharpenLevel: Float = 0f,
     val bgBlurLevel: Float = 0f,
     val bgBackdrop: BgBackdropMode = BgBackdropMode.NONE,
     val faceCleanLevel: Float = 0f,
+    val colorFixEnabled: Boolean = true,
     val hdUpscaleSave: Boolean = true,
     // Manual Adjustments
     val brightness: Float = 0f,

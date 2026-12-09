@@ -303,10 +303,17 @@ fun MNEnhanceApp(vm: EnhanceViewModel = viewModel()) {
             ) {
                 QuickActionPill(
                     icon = Icons.Rounded.AutoFixHigh,
-                    label = "Auto Enhance",
+                    label = "Remini HD Fix",
                     active = state.params.enhanceLevel > 0.5f,
                     color = StudioAccent,
                     onClick = { vm.applyAutoEnhanceOneTap() }
+                )
+                QuickActionPill(
+                    icon = Icons.Rounded.ColorLens,
+                    label = "Color Fix",
+                    active = state.params.colorFixEnabled,
+                    color = StudioGold,
+                    onClick = { vm.toggleColorFix(!state.params.colorFixEnabled) }
                 )
                 QuickActionPill(
                     icon = Icons.Rounded.LayersClear,
@@ -867,7 +874,38 @@ private fun AiAndBgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
             ) {
                 Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("AI HD Enhance", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Remini HD Fix", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { vm.toggleColorFix(!state.params.colorFixEnabled) },
+                color = if (state.params.colorFixEnabled) StudioGold.copy(0.22f) else Color(0xFF0F172A),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (state.params.colorFixEnabled) StudioGold else Color(0xFF1E293B)
+                ),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.ColorLens,
+                        contentDescription = null,
+                        tint = if (state.params.colorFixEnabled) StudioGold else Color(0xFF94A3B8),
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "Color Fix",
+                        color = if (state.params.colorFixEnabled) StudioGold else Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             Surface(
@@ -882,18 +920,18 @@ private fun AiAndBgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         Icons.Rounded.HighQuality,
                         contentDescription = null,
                         tint = if (state.params.hdUpscaleSave) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        "2x HD Save",
+                        "2x HD",
                         color = if (state.params.hdUpscaleSave) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -934,20 +972,23 @@ private fun AiAndBgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
 
         Spacer(Modifier.height(6.dp))
 
-        FeatureSlider("Auto Enhance Strength", Icons.Rounded.HighQuality, state.params.enhanceLevel, StudioAccent) {
+        FeatureSlider("Face Enhance (Eyes & Natural Skin)", Icons.Rounded.FaceRetouchingNatural, state.params.faceCleanLevel, Color(0xFFF472B6)) {
+            vm.setFaceCleanLevel(it)
+        }
+        FeatureSlider("Background Enhance (Unblur & Detail)", Icons.Rounded.HighQuality, state.params.bgEnhanceLevel, StudioPurple) {
+            vm.setBgEnhanceLevel(it)
+        }
+        FeatureSlider("Auto Enhance & Color Balance", Icons.Rounded.AutoAwesome, state.params.enhanceLevel, StudioAccent) {
             vm.setEnhanceLevel(it)
         }
-        FeatureSlider("Fix Flaws & White Balance", Icons.Rounded.AutoFixNormal, state.params.fixFlaws, StudioGold) {
+        FeatureSlider("Denoise & JPEG Deblock", Icons.Rounded.AutoFixNormal, state.params.fixFlaws, StudioGold) {
             vm.setFixFlaws(it)
-        }
-        FeatureSlider("Background Blur Amount", Icons.Rounded.BlurOn, state.params.bgBlurLevel, StudioPurple) {
-            vm.setBgBlurLevel(it)
-        }
-        FeatureSlider("Face Clean & Skin Retouch", Icons.Rounded.FaceRetouchingNatural, state.params.faceCleanLevel, Color(0xFFF472B6)) {
-            vm.setFaceCleanLevel(it)
         }
         FeatureSlider("Detail Sharpen", Icons.Rounded.Tune, state.params.sharpenLevel, StudioEmerald) {
             vm.setSharpenLevel(it)
+        }
+        FeatureSlider("Background Blur Amount", Icons.Rounded.BlurOn, state.params.bgBlurLevel, StudioPurple) {
+            vm.setBgBlurLevel(it)
         }
     }
 }

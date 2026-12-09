@@ -115,24 +115,30 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // 1-Tap Auto Enhancement button (Remini-grade portrait clarity + warm studio balance + eye pop)
+    // 1-Tap Auto Enhancement button (Remini Web style: Face Enhance + Background Enhance + Color Fix)
     fun applyAutoEnhanceOneTap() {
         val current = _uiState.value.params
         updateParams(
             current.copy(
-                enhanceLevel = 0.80f,
-                fixFlaws = 0.65f,
-                sharpenLevel = 0.50f,
-                faceCleanLevel = if (current.faceCleanLevel > 0.05f) current.faceCleanLevel else 0.65f,
+                enhanceLevel = 0.85f,
+                fixFlaws = 0.72f,
+                bgEnhanceLevel = 0.85f,
+                sharpenLevel = 0.58f,
+                faceCleanLevel = if (current.faceCleanLevel > 0.05f) current.faceCleanLevel else 0.72f,
+                colorFixEnabled = true,
                 hdUpscaleSave = true,
                 vectorEnabled = false
             )
         )
-        _uiState.update { it.copy(statusMessage = "Remini AI Auto Enhancement applied!") }
+        _uiState.update { it.copy(statusMessage = "Remini HD Auto Enhancement applied (Face + BG + Color Fix)!") }
     }
 
     fun toggleHdUpscaleSave(enabled: Boolean) {
         _uiState.update { it.copy(params = it.params.copy(hdUpscaleSave = enabled)) }
+    }
+
+    fun toggleColorFix(enabled: Boolean) {
+        updateParams(_uiState.value.params.copy(colorFixEnabled = enabled))
     }
 
     fun resetAllEdits() {
@@ -143,6 +149,7 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
     // AI & Background controls
     fun setEnhanceLevel(v: Float) = updateParams(_uiState.value.params.copy(enhanceLevel = v))
     fun setFixFlaws(v: Float) = updateParams(_uiState.value.params.copy(fixFlaws = v))
+    fun setBgEnhanceLevel(v: Float) = updateParams(_uiState.value.params.copy(bgEnhanceLevel = v))
     fun setSharpenLevel(v: Float) = updateParams(_uiState.value.params.copy(sharpenLevel = v))
     fun setFaceCleanLevel(v: Float) = updateParams(_uiState.value.params.copy(faceCleanLevel = v))
 
@@ -372,8 +379,8 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
                     val w = info.size.width
                     val h = info.size.height
                     val longest = max(w, h)
-                    if (longest > 1800 && longest > 0) {
-                        val ratio = 1800f / longest.toFloat()
+                    if (longest > 2560 && longest > 0) {
+                        val ratio = 2560f / longest.toFloat()
                         decoder.setTargetSize(
                             max(1, (w * ratio).roundToInt()),
                             max(1, (h * ratio).roundToInt())
@@ -402,7 +409,7 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
             if (srcMax <= 0) error("Could not read image dimensions")
 
             val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = computeSampleSize(srcMax, 1800)
+                inSampleSize = computeSampleSize(srcMax, 2560)
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val decoded = resolver.openInputStream(uri)?.use { stream ->
@@ -421,7 +428,7 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
             }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
             val oriented = applyExifRotation(ensureSoftwareArgb8888(decoded), orientation)
-            val hiCapped = scaleDownIfNeeded(oriented, 1800)
+            val hiCapped = scaleDownIfNeeded(oriented, 2560)
             val preview = scaleDownIfNeeded(hiCapped, 960)
             preview to hiCapped
         }
