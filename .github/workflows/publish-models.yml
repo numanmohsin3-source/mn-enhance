@@ -26,6 +26,14 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch
           pip install onnx onnxruntime onnxconverter-common onnxscript numpy
 
+      - name: Fetch GFPGAN architecture code (Apache-2.0)
+        working-directory: tools/models
+        run: |
+          git clone --depth 1 https://github.com/TencentARC/GFPGAN.git gfpgan_src
+          mkdir -p garch
+          cp gfpgan_src/gfpgan/archs/gfpganv1_clean_arch.py gfpgan_src/gfpgan/archs/stylegan2_clean_arch.py garch/
+          sed -i 's/from .stylegan2_clean_arch/from stylegan2_clean_arch/' garch/gfpganv1_clean_arch.py
+
       - name: Download official weights
         working-directory: tools/models
         run: |

@@ -160,21 +160,21 @@ object ImageProcessorEngine {
             applyObjectInpaint(pixels, w, h, params.appliedEraseStrokes)
         }
 
-        // 2. Stage 1: Guided Edge-Preserving Denoise & JPEG Deblocking
+        // 2. Remini Stage 1: Guided Edge-Preserving Denoise & JPEG Deblocking
         val denoiseAmount = max(params.fixFlaws * 0.85f, params.enhanceLevel * 0.55f)
         if (denoiseAmount > 0.04f) {
             applyGuidedDenoise(pixels, w, h, denoiseAmount, resScale)
         }
 
-        // 3. Stage 2: Color Fix (Skin-Protected Auto WB + Shadow Recovery + Crisp Contrast)
+        // 3. Remini Stage 2: Color Fix (Skin-Protected Auto WB + Shadow Recovery + Crisp Contrast)
         if (params.colorFixEnabled && (params.fixFlaws > 0.01f || params.enhanceLevel > 0.01f)) {
-            applyStudioColorFix(pixels, params.fixFlaws, params.enhanceLevel)
+            applyReminiColorFix(pixels, params.fixFlaws, params.enhanceLevel)
         }
 
-        // 4. Stage 3: Face Enhance (Polygon Contours + Frequency-Sep Skin + Eye Catchlight)
+        // 4. Remini Stage 3: Face Enhance (Polygon Contours + Frequency-Sep Skin + Eye Catchlight)
         val faceStrength = max(params.faceCleanLevel, params.enhanceLevel * 0.55f)
         if (faceStrength > 0.01f) {
-            applyStudioFaceEnhance(pixels, w, h, faceStrength, resScale, cache?.faces.orEmpty())
+            applyReminiFaceEnhance(pixels, w, h, faceStrength, resScale, cache?.faces.orEmpty())
         }
 
         // 5. Manual Adjustments
@@ -182,11 +182,11 @@ object ImageProcessorEngine {
             applyManualAdjustments(pixels, params)
         }
 
-        // 6. Stage 4: Background Enhance + Multi-Scale Unblur & Clarity
+        // 6. Remini Stage 4: Background Enhance + Multi-Scale Unblur & Clarity
         val fgClarity = max(params.sharpenLevel, params.enhanceLevel * 0.78f)
         val bgClarity = max(fgClarity, params.bgEnhanceLevel * 0.92f)
         if (fgClarity > 0.01f || bgClarity > 0.01f) {
-            applyStudioMultiScaleClarity(pixels, w, h, fgClarity, bgClarity, resScale, cache)
+            applyReminiMultiScaleClarity(pixels, w, h, fgClarity, bgClarity, resScale, cache)
         }
 
         // 7. Trending Studio Presets
@@ -456,12 +456,12 @@ object ImageProcessorEngine {
     }
 
     /**
-     * Color Fix:
+     * Remini Color Fix:
      * 1. Skin-safe Auto White Balance (neutralizes yellow/blue indoor casts without washing out warmth).
      * 2. True full-range dynamic contrast (NO milky blackToe = 14!) + deep shadow lift.
      * 3. Skin-protected vibrance for vibrant clothes/sky and natural portrait tones.
      */
-    private fun applyStudioColorFix(
+    private fun applyReminiColorFix(
         pixels: IntArray,
         fixFlaws: Float,
         enhanceLevel: Float
@@ -584,13 +584,13 @@ object ImageProcessorEngine {
     }
 
     /**
-     * Face Enhance:
+     * Remini Face Enhance:
      * 1. Exact ML Kit Polygon Masking for Face Oval, Left/Right Eyes, Brows & Lips.
      * 2. Frequency-Separation Skin Restoration: smooths blemishes/blotches while keeping natural micro-pores!
      * 3. Eye Iris/Lash Micro-Sharpness + Sclera Brightness + Catchlight Pop.
      * 4. Brow & Lip texture enhancement.
      */
-    private fun applyStudioFaceEnhance(
+    private fun applyReminiFaceEnhance(
         pixels: IntArray,
         w: Int,
         h: Int,
@@ -776,7 +776,7 @@ object ImageProcessorEngine {
      * Uses two resolution-normalized scales + local neighborhood overshoot clamping (zero halos!)
      * + independent Background Enhance boost when bgClarity > fgClarity.
      */
-    private fun applyStudioMultiScaleClarity(
+    private fun applyReminiMultiScaleClarity(
         pixels: IntArray,
         w: Int,
         h: Int,

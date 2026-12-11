@@ -12,3 +12,5 @@ local.properties
 tools/models/out/
 tools/models/*.pth
 __pycache__/
+tools/models/garch/
+tools/models/gfpgan_src/
