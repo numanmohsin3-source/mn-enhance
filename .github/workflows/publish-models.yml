@@ -2,12 +2,18 @@ name: Publish AI models
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'tools/models/**'
+      - '.github/workflows/publish-models.yml'
 
 jobs:
   models:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +34,8 @@ jobs:
 
       - name: Export and verify Real-ESRGAN + GFPGAN
         working-directory: tools/models
-        run: python export_models.py sr gfpgan
+        shell: bash
+        run: python export_models.py sr gfpgan 2>&1 | tee export.log
 
       - name: Download and verify DDColor (colorize)
         working-directory: tools/models
@@ -54,3 +61,17 @@ jobs:
             --title "AI models v1" \
             --notes "On-device AI models downloaded by MN Enhance on first use."
           gh release upload models-v1 realesr_general_x4v3.onnx gfpgan_v14_fp16.onnx ddcolor_tiny_fp16.onnx --clobber
+
+      - name: Report failure as an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "Model publishing failed for commit ${GITHUB_SHA}."
+            echo
+            echo '```'
+            tail -n 80 tools/models/export.log 2>/dev/null || echo "No export log."
+            echo '```'
+          } > report.md
+          gh issue create --title "Model publish failed (${GITHUB_SHA::7})" --body-file report.md
