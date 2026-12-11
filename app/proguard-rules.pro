@@ -7,3 +7,5 @@
 -dontwarn com.google.android.gms.**
 -dontwarn javax.annotation.**
 -dontwarn org.checkerframework.**
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

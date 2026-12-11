@@ -43,6 +43,8 @@ import androidx.compose.material.icons.rounded.AutoFixNormal
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.Compare
@@ -71,6 +73,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -220,7 +223,7 @@ fun MNEnhanceApp(vm: EnhanceViewModel = viewModel()) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "Auto Enhance • Manual • BG Erase • Object Remove",
+                    "AI HD • Face Restore • Colorize • Edit",
                     color = Color(0xFF94A3B8),
                     fontSize = 10.5.sp,
                     maxLines = 1,
@@ -302,8 +305,29 @@ fun MNEnhanceApp(vm: EnhanceViewModel = viewModel()) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 QuickActionPill(
+                    icon = Icons.Rounded.AutoAwesome,
+                    label = "AI Enhance",
+                    active = state.aiApplied,
+                    color = StudioAccent,
+                    onClick = { vm.runAiEnhance() }
+                )
+                QuickActionPill(
+                    icon = Icons.Rounded.Face,
+                    label = "Face Restore",
+                    active = false,
+                    color = Color(0xFFF472B6),
+                    onClick = { vm.runAiFaceRestore() }
+                )
+                QuickActionPill(
+                    icon = Icons.Rounded.Palette,
+                    label = "Colorize",
+                    active = false,
+                    color = StudioEmerald,
+                    onClick = { vm.runAiColorize() }
+                )
+                QuickActionPill(
                     icon = Icons.Rounded.AutoFixHigh,
-                    label = "Remini HD Fix",
+                    label = "Quick Fix",
                     active = state.params.enhanceLevel > 0.5f,
                     color = StudioAccent,
                     onClick = { vm.applyAutoEnhanceOneTap() }
@@ -384,7 +408,7 @@ fun MNEnhanceApp(vm: EnhanceViewModel = viewModel()) {
                 )
             } else {
                 InteractivePhotoCanvas(
-                    before = state.originalBitmap!!,
+                    before = state.beforeBitmap ?: state.originalBitmap!!,
                     after = state.previewBitmap!!,
                     isTransparentBg = state.params.bgBackdrop == BgBackdropMode.TRANSPARENT,
                     isVector = state.params.vectorEnabled,
@@ -395,7 +419,14 @@ fun MNEnhanceApp(vm: EnhanceViewModel = viewModel()) {
                 )
             }
 
-            if (state.isProcessing || state.isAnalyzingAi) {
+            if (state.aiStage != null) {
+                AiProgressCard(
+                    stage = state.aiStage!!,
+                    progress = state.aiProgress,
+                    onCancel = { vm.cancelAiJob() },
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else if (state.isProcessing || state.isAnalyzingAi) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -435,10 +466,10 @@ fun MNEnhanceApp(vm: EnhanceViewModel = viewModel()) {
             title = { Text("MN Enhance Privacy Shield", color = Color.White, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    "• 100% On-Device AI (ML Kit Selfie Segmentation & Face Detection).\n" +
-                        "• ZERO Internet permission — your photos never leave your phone.\n" +
+                    "• 100% On-Device AI: Real-ESRGAN (HD), GFPGAN (Face Restore), DDColor (Colorize), ML Kit.\n" +
+                        "• Internet is used only once to download each AI model. Your photos never leave your phone.\n" +
                         "• ZERO ads, trackers, or analytics.\n" +
-                        "• Supports Auto Enhance, Manual Edit, Transparent BG Cutout, Object Removal & Vector .SVG Export.",
+                        "• Also: Manual Edit, BG Remove/Blur, Object Removal & Vector .SVG Export.",
                     color = Color(0xFFCBD5E1),
                     fontSize = 13.sp
                 )
@@ -856,9 +887,31 @@ private fun AiAndBgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(210.dp)
+            .height(250.dp)
             .verticalScroll(rememberScrollState())
     ) {
+        val aiBusy = state.aiStage != null
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            AiActionButton("AI Enhance", Icons.Rounded.AutoAwesome, StudioAccent, !aiBusy, Modifier.weight(1.2f)) {
+                vm.runAiEnhance()
+            }
+            AiActionButton("Face", Icons.Rounded.Face, Color(0xFFF472B6), !aiBusy, Modifier.weight(1f)) {
+                vm.runAiFaceRestore()
+            }
+            AiActionButton("Colorize", Icons.Rounded.Palette, StudioEmerald, !aiBusy, Modifier.weight(1f)) {
+                vm.runAiColorize()
+            }
+        }
+        Text(
+            "AI runs on your phone. First use downloads the model once.",
+            color = Color(0xFF64748B),
+            fontSize = 10.sp,
+            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -874,7 +927,7 @@ private fun AiAndBgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
             ) {
                 Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Remini HD Fix", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Quick Fix", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
 
             Surface(
@@ -1317,6 +1370,79 @@ private fun VectorSvgPanel(state: EnhanceUiState, vm: EnhanceViewModel) {
                 Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Save PNG", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiActionButton(
+    label: String,
+    icon: ImageVector,
+    color: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = color,
+            contentColor = Color(0xFF06121E)
+        )
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+@Composable
+private fun AiProgressCard(
+    stage: String,
+    progress: Float,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 28.dp),
+        color = Color(0xEE0B1220),
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, StudioAccent.copy(alpha = 0.5f))
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = StudioAccent, modifier = Modifier.size(26.dp))
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stage,
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp)),
+                color = StudioAccent,
+                trackColor = Color(0xFF1E293B)
+            )
+            Spacer(Modifier.height(4.dp))
+            Text("${(progress * 100).roundToInt()}%", color = Color(0xFF94A3B8), fontSize = 11.sp)
+            TextButton(onClick = onCancel) {
+                Text("Cancel", color = StudioCoral)
             }
         }
     }

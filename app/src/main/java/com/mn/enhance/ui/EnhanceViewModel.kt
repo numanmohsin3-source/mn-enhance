@@ -11,6 +11,7 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mn.enhance.engine.AiAnalysisCache
+import com.mn.enhance.engine.AiEnhancer
 import com.mn.enhance.engine.ImageProcessorEngine
 import com.mn.enhance.engine.VectorSvgConverter
 import com.mn.enhance.model.BgBackdropMode
@@ -19,6 +20,7 @@ import com.mn.enhance.model.EnhanceParams
 import com.mn.enhance.model.StudioTab
 import com.mn.enhance.model.TrendingFilter
 import com.mn.enhance.model.VectorResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,8 +47,15 @@ data class EnhanceUiState(
     val isProcessing: Boolean = false,
     val isAnalyzingAi: Boolean = false,
     val statusMessage: String? = null,
-    val showSecurityDialog: Boolean = false
+    val showSecurityDialog: Boolean = false,
+    // Neural AI pipeline (Real-ESRGAN / GFPGAN / DDColor)
+    val beforeBitmap: Bitmap? = null,
+    val aiStage: String? = null,
+    val aiProgress: Float = 0f,
+    val aiApplied: Boolean = false
 )
+
+enum class AiJobKind { ENHANCE, FACE, COLORIZE }
 
 class EnhanceViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -54,6 +63,11 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<EnhanceUiState> = _uiState.asStateFlow()
 
     private var renderJob: Job? = null
+    private var aiJob: Job? = null
+
+    // Untouched imported photo (preview + high-res), used for Before/After and Reset.
+    private var importedPreview: Bitmap? = null
+    private var importedHighRes: Bitmap? = null
 
     fun loadImageFromUri(uri: Uri) {
         viewModelScope.launch {
@@ -71,8 +85,14 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }
             val (previewSrc, highResSrc) = pair
+            aiJob?.cancel()
+            importedPreview = previewSrc
+            importedHighRes = highResSrc
             _uiState.update {
                 it.copy(
+                    beforeBitmap = previewSrc,
+                    aiApplied = false,
+                    aiStage = null,
                     originalBitmap = previewSrc,
                     previewBitmap = previewSrc,
                     highResSourceBitmap = highResSrc,
@@ -115,7 +135,88 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // 1-Tap Auto Enhancement button (Remini Web style: Face Enhance + Background Enhance + Color Fix)
+    // ---------------------------------------------------------------- Neural AI actions
+
+    fun runAiEnhance() = runAiJob(AiJobKind.ENHANCE)
+    fun runAiFaceRestore() = runAiJob(AiJobKind.FACE)
+    fun runAiColorize() = runAiJob(AiJobKind.COLORIZE)
+
+    fun cancelAiJob() {
+        aiJob?.cancel()
+        _uiState.update { it.copy(aiStage = null, aiProgress = 0f, statusMessage = "AI cancelled") }
+    }
+
+    private fun runAiJob(kind: AiJobKind) {
+        val st = _uiState.value
+        val hi = st.highResSourceBitmap ?: return
+        if (st.aiStage != null) return
+        aiJob = viewModelScope.launch {
+            _uiState.update { it.copy(aiStage = "Preparing AI…", aiProgress = 0f) }
+            val ctx = getApplication<Application>()
+            val progress = AiEnhancer.Progress { stage, f ->
+                _uiState.update { it.copy(aiStage = stage, aiProgress = f) }
+            }
+            try {
+                val (result, message) = when (kind) {
+                    AiJobKind.ENHANCE -> {
+                        val out = AiEnhancer.enhance(ctx, hi, restoreFaces = true, progress = progress)
+                        out to "AI Enhance done • ${out.width}x${out.height} HD"
+                    }
+                    AiJobKind.FACE -> {
+                        val (out, n) = AiEnhancer.restoreFacesOnly(ctx, hi, progress)
+                        out to (if (n == 0) "No face found in this photo" else "Restored $n face(s)")
+                    }
+                    AiJobKind.COLORIZE -> {
+                        AiEnhancer.colorize(ctx, hi, progress) to "AI Colorize done"
+                    }
+                }
+                val preview = withContext(Dispatchers.Default) { scaleDownIfNeeded(result, 1280) }
+                val cleanParams = EnhanceParams(colorFixEnabled = false, hdUpscaleSave = false)
+                _uiState.update {
+                    it.copy(
+                        originalBitmap = preview,
+                        previewBitmap = preview,
+                        highResSourceBitmap = result,
+                        aiApplied = true,
+                        aiStage = null,
+                        aiProgress = 0f,
+                        params = cleanParams,
+                        vectorResult = null,
+                        pendingStrokes = emptyList(),
+                        aiCache = null,
+                        isAnalyzingAi = true,
+                        statusMessage = message
+                    )
+                }
+                updateParams(cleanParams)
+                runAiAnalysis(preview)
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(aiStage = null, aiProgress = 0f) }
+                throw e
+            } catch (oom: OutOfMemoryError) {
+                _uiState.update {
+                    it.copy(aiStage = null, aiProgress = 0f, statusMessage = "Photo too large for this phone's memory")
+                }
+            } catch (t: Throwable) {
+                val reason = t.localizedMessage ?: t.javaClass.simpleName
+                _uiState.update {
+                    it.copy(
+                        aiStage = null,
+                        aiProgress = 0f,
+                        statusMessage = "AI error: $reason"
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        aiJob?.cancel()
+        AiEnhancer.release()
+        super.onCleared()
+    }
+
+    // Quick filter-based enhancement (no neural network)
     fun applyAutoEnhanceOneTap() {
         val current = _uiState.value.params
         updateParams(
@@ -130,7 +231,7 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
                 vectorEnabled = false
             )
         )
-        _uiState.update { it.copy(statusMessage = "Remini HD Auto Enhancement applied (Face + BG + Color Fix)!") }
+        _uiState.update { it.copy(statusMessage = "Quick Fix applied (Face + BG + Color Fix filters)") }
     }
 
     fun toggleHdUpscaleSave(enabled: Boolean) {
@@ -142,6 +243,22 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun resetAllEdits() {
+        val prev = importedPreview
+        val hi = importedHighRes
+        if (_uiState.value.aiApplied && prev != null && hi != null) {
+            _uiState.update {
+                it.copy(
+                    originalBitmap = prev,
+                    previewBitmap = prev,
+                    highResSourceBitmap = hi,
+                    beforeBitmap = prev,
+                    aiApplied = false,
+                    aiCache = null,
+                    isAnalyzingAi = true
+                )
+            }
+            viewModelScope.launch { runAiAnalysis(prev) }
+        }
         _uiState.update { it.copy(pendingStrokes = emptyList(), isObjectSelectMode = false) }
         updateParams(EnhanceParams())
     }
@@ -199,11 +316,19 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
             val (newPrev, newHi) = withContext(Dispatchers.Default) {
                 transform(prev) to transform(hi)
             }
+            val newBefore = withContext(Dispatchers.Default) {
+                importedPreview = importedPreview?.let(transform)
+                importedHighRes = importedHighRes?.let(transform)
+                _uiState.value.beforeBitmap?.let { b ->
+                    if (b === prev) newPrev else transform(b)
+                }
+            }
             val resetStrokesParams = _uiState.value.params.copy(appliedEraseStrokes = emptyList())
             _uiState.update {
                 it.copy(
                     originalBitmap = newPrev,
                     highResSourceBitmap = newHi,
+                    beforeBitmap = newBefore,
                     pendingStrokes = emptyList(),
                     params = resetStrokesParams,
                     aiCache = null,
@@ -325,8 +450,14 @@ class EnhanceViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { it.copy(isProcessing = true, statusMessage = "Rendering HD output...") }
             val bitmapToSave = if (state.params.vectorEnabled && state.vectorResult != null) {
                 state.vectorResult.previewBitmap
+            } else if (state.aiApplied && state.params == EnhanceParams(colorFixEnabled = false, hdUpscaleSave = false)) {
+                // Pure AI result: save the full-resolution neural output untouched.
+                highRes
             } else {
-                val hdSource = ImageProcessorEngine.prepareHdUpscaledSource(highRes, state.params.hdUpscaleSave)
+                val hdSource = ImageProcessorEngine.prepareHdUpscaledSource(
+                    highRes,
+                    state.params.hdUpscaleSave && !state.aiApplied
+                )
                 val hiCache = ImageProcessorEngine.analyzeImage(hdSource)
                 ImageProcessorEngine.process(hdSource, state.params, hiCache)
             }
